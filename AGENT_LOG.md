@@ -528,3 +528,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Full suite 149 passed offline. Not deployed.
 - **Status:** `RELEASED`
+
+### [2026-12-12 14:23] `claude-advisory` — `DONE`
+- **Task:** Campaign designer (advisory) and a durable `export_campaign` workflow, on the PR #14 branch. Not wired to spend: the workflow only runs if the allocator grants a bid, and `DURABLE_ALLOW_SPEND` is off by default. No live actions.
+- **Files:** `ground_segment/advisors/campaign.py` (new), `ground_segment/durable/export.py` (new), `tools/campaign.py` (new), `tests/test_campaign.py` (new), `ground_segment/durable/runtime.py` (registers the workflow), `README.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 153 passed offline. The workflow mirrors the action shapes of the hand-written biopharma flow in `explorator.py`; the reentry and sale receipt wording is not verified live.
+- **Status:** `RELEASED`

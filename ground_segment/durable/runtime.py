@@ -140,7 +140,9 @@ class DurableRuntime:
         self._seeded, self.seed_file = False, SEED_FILE
         self.standings_every, self.sweep_every = max(1, standings_every), max(1, sweep_every)
         self.engine = DurableEngine(db, client)
-        for registry in (REGISTRY, MCP_REGISTRY, EXPLORER_REGISTRY):
+        from .export import EXPORT_REGISTRY
+
+        for registry in (REGISTRY, MCP_REGISTRY, EXPLORER_REGISTRY, EXPORT_REGISTRY):
             for kind, fn in registry.items():
                 self.engine.register(kind, fn)
         self.engine.hosted_mcp = hosted_mcp if hosted_mcp is not None else HostedMcp.from_config(config)  # type: ignore[attr-defined]
