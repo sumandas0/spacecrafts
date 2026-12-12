@@ -78,13 +78,17 @@ class StreamIngestor:
                                     self.db.kv_set("last_cold_state", snap)
                                 except DsnGuardBlockedError as exc:
                                     log.warning("Skipped cold resync due to DSN guard: %s", exc)
+                                    snap = None
                                 last_seq = await self.backfill_http(epoch, 0)
+                                if snap is not None:
+                                    self.db.ingest_cold_impacts(snap.get("recent_impacts", []))
                             elif evicted is not None and int(evicted) > last_seq:
                                 self.dropped_gaps += 1
                                 log.warning("Server evicted packets before seq=%s (cursor=%d)", evicted, last_seq)
                                 try:
                                     snap = await self.client.cold_state_snapshot(srv_tick, compact=True)
                                     self.db.kv_set("last_cold_state", snap)
+                                    self.db.ingest_cold_impacts(snap.get("recent_impacts", []))
                                 except DsnGuardBlockedError:
                                     pass
                         elif kind == "stream_lagged":

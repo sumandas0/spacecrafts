@@ -14,7 +14,7 @@ def step(telem, mem):
     max_td = telem["max_touchdown_speed_ms"]
     slope = telem["terrain_slope_deg"]
     boulder = telem["boulder_hazard"]
-    micro_g = (local_g < 0.05) or (telem["anchor_required_above_ms"] > 0.0)
+    micro_g = local_g < 0.05
 
     # Always compute explicit retrograde pitch (omitting pitch_deg holds +90 deg radial up!)
     if v_surf > 0.3:
@@ -54,6 +54,7 @@ def step(telem, mem):
 
         # Estimate braking distance for horizontal + vertical velocity
         a_net_all = max(0.2, a_all - local_g)
+        d_stop_all = (v_surf * v_surf) / max(0.2, 2.0 * 0.65 * a_net_all)
         t_brake = v_surf / max(0.1, 0.72 * a_net_all)
         alt_drop = max(0.0, -vr) * t_brake + 0.5 * local_g * t_brake * t_brake
 
@@ -61,9 +62,9 @@ def step(telem, mem):
             # Gentle 1-engine horizontal kill on microgravity bodies
             use_eng = 1
             thr = clamp(abs(v_rel_t) / max(0.5, a_1 * 4.0), 0.32, 0.65)
-        elif alt <= alt_drop * 1.45 + 1800.0 or abs(v_rel_t) > 250.0:
+        elif alt <= max(d_stop_all * 1.40 + 1500.0, alt_drop * 1.45 + 1800.0) or abs(v_rel_t) > 250.0:
             use_eng = n_eng
-            thr = 0.92 if abs(v_rel_t) > 120.0 else 0.55
+            thr = 1.0 if (alt <= d_stop_all * 1.50 + 2000.0 or abs(v_rel_t) > 120.0) else 0.78
         else:
             use_eng = 1
             thr = 0.0

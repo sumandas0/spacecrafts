@@ -51,6 +51,24 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
   </div>
   <div class="card" style="margin-top:14px">
+    <div class="label">Technocrat Board Decrees &amp; 4 Frontier Expansion Gates</div>
+    <div id="gates" style="margin:6px 0 10px 0;font-size:12px;color:var(--mut)"></div>
+    <table id="decrees"><thead><tr><th>Tick</th><th>Trigger</th><th>Decider</th><th>Latency</th><th>Binding Decree</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <div class="label">Engineering &amp; Repair Swarm (P0 Immune System · Spares Logistics · Continuous FDIR)</div>
+    <div id="eng-meta" style="margin:6px 0 10px 0;font-size:12px;color:var(--mut)"></div>
+    <table id="engineering"><thead><tr><th>Node</th><th>Assets</th><th>Min Health</th><th>Risk / Thresh</th><th>Robotics</th><th>Spares</th><th>Repairs</th><th>Burn (t/tick)</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <div class="label">Live Fleet Health (3-Tier Comms-Safe · P0 Mechanics Guarded)</div>
+    <table id="fleet"><thead><tr><th>Assembly</th><th>Label</th><th>Orbit/Node</th><th>Link Tier</th><th>Health</th><th>Temp (K)</th><th>Power</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <div class="label">Orbital Debris &amp; Conjunction Avoidance Radar</div>
+    <table id="debris"><thead><tr><th>Node</th><th>Risk</th><th>Est. Debris (t)</th><th>Conjunctions Dodged</th><th>Collisions</th><th>Avoid New Deploy</th><th>Last Tick</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="card" style="margin-top:14px">
     <div class="label">Swarm Decision &amp; Audit Feed</div>
     <table id="decisions"><thead><tr><th>Tick</th><th>Agent</th><th>Trigger</th><th>Summary</th></tr></thead><tbody></tbody></table>
   </div>
@@ -66,8 +84,25 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="card"><div class="label">Credit Debt</div><div class="val ${t.credit_debt>0?'warn':'ok'}">${fmt(t.credit_debt||0)}</div></div>
         <div class="card"><div class="label">Cursor (Epoch / Seq)</div><div class="val">${d.stream_epoch} / ${d.last_seq}</div></div>
         <div class="card"><div class="label">Home Weather</div><div class="val">${(t.home_weather&&t.home_weather.clearance)||'unknown'}</div></div>
+        <div class="card"><div class="label">Conjunctions Dodged</div><div class="val ${(d.debris&&d.debris.total_collisions>0)?'warn':'ok'}">${(d.debris&&d.debris.total_conjunctions_avoided)||0} · ${(d.debris&&d.debris.total_estimated_debris_t)||0}t</div></div>
         <div class="card"><div class="label">Packets Persisted</div><div class="val">${Object.values(d.packet_counts||{}).reduce((a,b)=>a+b,0)}</div></div>
       `;
+      const fg = d.frontier_gates || {};
+      document.getElementById('gates').innerHTML = fg.target_hub ? `Target: <b>${fg.target_hub}</b> · G1 Treasury: <span class="${fg.gate1_treasury?'ok':'bad'}">${fg.gate1_treasury?'GREEN':'HOLD'}</span> · G2 Fleet Health (${fg.min_health}): <span class="${fg.gate2_fleet_health?'ok':'bad'}">${fg.gate2_fleet_health?'GREEN':'HOLD'}</span> · G3 Clean Orbit (${fg.debris_t}t): <span class="${fg.gate3_clean_orbit?'ok':'bad'}">${fg.gate3_clean_orbit?'GREEN':'HOLD'}</span> · G4 Pad Free: <span class="${fg.gate4_pad_free?'ok':'bad'}">${fg.gate4_pad_free?'GREEN':'BUSY'}</span>` : 'Evaluating Frontier Gates...';
+      document.querySelector('#decrees tbody').innerHTML = (d.board_decrees||[]).map(b =>
+        `<tr><td>${b.tick}</td><td class="warn">${b.trigger_reason}</td><td>${b.decider}</td><td>${b.latency_ms}ms</td><td>${b.summary}</td></tr>`
+      ).join('') || '<tr><td colspan="5">Board standing by (exception-only mode)</td></tr>';
+      const eng = d.engineering || {};
+      document.getElementById('eng-meta').innerHTML = eng.active ? `Status: <span class="ok">ACTIVE</span> · Repairs: <b>${eng.total_repairs_completed||0}</b> · Parts Used: <b>${eng.total_parts_consumed_t||0}t</b> · FDIR: <b>${eng.fdir_program||'-'}</b> (${eng.fdir_bound_count||0} bound) · Throttled: <b>${(eng.throttled_assets||[]).length}</b> · Active Shuttles: <b>${(eng.active_resupplies||[]).length}</b>` : 'Engineering Swarm initializing...';
+      document.querySelector('#engineering tbody').innerHTML = (eng.nodes||[]).map(n =>
+        `<tr><td>${n.node_id}</td><td>${n.asset_count}</td><td class="${n.min_health>=0.85?'ok':(n.min_health>=0.7?'warn':'bad')}">${(n.min_health*100).toFixed(1)}%</td><td>${n.risk_level} (&lt;${(n.repair_threshold*100).toFixed(0)}%)</td><td class="${n.robotic_ok?'ok':'bad'}">${n.robotic_ok?'READY':'MISSING'}</td><td class="${n.spares_status==='OK'?'ok':(n.spares_status==='RESUPPLYING'?'warn':'bad')}">${n.spares_status}</td><td>${n.repairs_count} (${n.parts_consumed_t}t)</td><td>${n.burn_rate_t_per_tick}</td></tr>`
+      ).join('') || '<tr><td colspan="8">No off-Earth engineering sectors yet</td></tr>';
+      document.querySelector('#fleet tbody').innerHTML = ((t.assemblies)||[]).map(a =>
+        `<tr><td>${a.assembly_id}</td><td>${a.label||'-'}</td><td>${a.node_id}</td><td>${a.link_tier||'high_gain_pass'}</td><td class="${(a.health||0)>=0.85?'ok':((a.health||0)>=0.5?'warn':'bad')}">${a.health!=null?(a.health*100).toFixed(1)+'%':'BLACKOUT'}</td><td>${a.bus_temp_k!=null?Number(a.bus_temp_k).toFixed(1):'-'}</td><td>${a.power_ratio!=null?(a.power_ratio*100).toFixed(0)+'%':'-'}</td></tr>`
+      ).join('') || '<tr><td colspan="7">No active assemblies</td></tr>';
+      document.querySelector('#debris tbody').innerHTML = ((d.debris&&d.debris.nodes)||[]).map(n =>
+        `<tr><td>${n.node_id}</td><td class="${n.risk_level==='KESSLER_CRITICAL'?'bad':(n.risk_level==='HIGH'?'warn':'ok')}">${n.risk_level}</td><td>${n.estimated_debris_t}</td><td class="ok">${n.conjunction_count}</td><td class="${n.collision_count>0?'bad':'ok'}">${n.collision_count}</td><td>${n.avoid_new_deployments?'YES':'no'}</td><td>${n.last_event_tick||'-'}</td></tr>`
+      ).join('') || '<tr><td colspan="7">All orbits clean</td></tr>';
       document.querySelector('#workflows tbody').innerHTML = (d.workflows||[]).map(w =>
         `<tr><td>${w.workflow_id}</td><td>${w.kind}</td><td class="warn">${w.state}</td><td>${w.updated_tick}</td></tr>`
       ).join('') || '<tr><td colspan="4">No workflows</td></tr>';
@@ -127,6 +162,8 @@ def create_dashboard_app(
     def overview() -> Dict[str, Any]:
         epoch, last_seq, last_tick = db.get_cursor()
         rows = db.conn.execute("SELECT tick, agent_name, trigger_kind, summary FROM agent_decisions ORDER BY id DESC LIMIT 20").fetchall()
+        decree_rows = db.conn.execute("SELECT tick, trigger_reason, decider, summary, latency_ms FROM board_decrees ORDER BY id DESC LIMIT 12").fetchall()
+        reg_rows = db.conn.execute("SELECT region_id, body_id, status, fitness_score, policy_version FROM regions").fetchall()
         return {
             "healthy": True if ingestor is None else ingestor.connected,
             "stream_epoch": epoch,
@@ -137,12 +174,25 @@ def create_dashboard_app(
             "workflows": db.list_workflows(),
             "flights": db.recent_flights(limit=15),
             "decisions": [dict(r) for r in rows],
+            "board_decrees": [dict(r) for r in decree_rows],
+            "regions": [dict(r) for r in reg_rows],
+            "frontier_gates": db.kv_get("frontier_gates"),
             "day0_plan": db.kv_get("day0_plan"),
+            "debris": tools.get_debris_status(current_tick=last_tick),
+            "engineering": tools.get_engineering_status(),
         }
 
     @app.get("/api/mcp/overview")
     def mcp_overview() -> Dict[str, Any]:
         return tools.get_company_overview()
+
+    @app.get("/api/mcp/engineering")
+    def mcp_engineering() -> Dict[str, Any]:
+        return tools.get_engineering_status()
+
+    @app.get("/api/mcp/debris")
+    def mcp_debris() -> Dict[str, Any]:
+        return tools.get_debris_status()
 
     @app.get("/api/mcp/failed-flights")
     def mcp_failed_flights() -> Any:

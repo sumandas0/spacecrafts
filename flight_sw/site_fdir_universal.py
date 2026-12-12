@@ -2,16 +2,62 @@ ALLOW_OVERCLOCK = False
 
 
 def step_site(telem, mem):
+    # Read debris & conjunction sensors safely (guard against JSON null/None on live server!)
+    coll_risk = telem.get("collision_risk_pct", 0.0)
+    if coll_risk == None:
+        coll_risk = 0.0
+    debris_t = telem.get("orbital_debris_t", 0.0)
+    if debris_t == None:
+        debris_t = 0.0
+    in_conj = bool(telem.get("in_conjunction", False))
+    anom = telem.get("anomaly_code", "")
+    if anom == None:
+        anom = ""
+    debris_anomaly = ("DEBRIS" in anom) or ("CONJUNCTION" in anom)
+    should_evade = (
+        coll_risk > 0.05
+        or debris_t >= 0.5
+        or (in_conj and coll_risk > 0.0)
+        or debris_anomaly
+    )
+    if should_evade and (coll_risk > 0.05 or debris_anomaly):
+        mem["evasion_count"] = mem.get("evasion_count", 0) + 1
+    if debris_t > mem.get("peak_debris_t", 0.0):
+        mem["peak_debris_t"] = round(debris_t, 2)
+    if coll_risk > mem.get("peak_risk_pct", 0.0):
+        mem["peak_risk_pct"] = round(coll_risk, 2)
+
+    loop_a = telem["loop_a_kpa"]
+    loop_b = telem["loop_b_kpa"]
+    prev_a = mem.get("prev_loop_a", loop_a)
+    prev_b = mem.get("prev_loop_b", loop_b)
+    a_leaking = (loop_a < 75.0) or (loop_a < 195.0 and loop_b > loop_a + 15.0) or (loop_a < prev_a - 5.0)
+    b_leaking = (loop_b < 75.0) or (loop_b < 195.0 and loop_a > loop_b + 15.0) or (loop_b < prev_b - 5.0)
+    mem["prev_loop_a"] = round(loop_a, 1)
+    mem["prev_loop_b"] = round(loop_b, 1)
+
+    a_ok = not a_leaking
+    b_ok = not b_leaking
+    if a_ok and b_ok:
+        best_coolant = "dual"
+    elif a_ok:
+        best_coolant = "loop_a"
+    elif b_ok:
+        best_coolant = "loop_b"
+    else:
+        best_coolant = "dual"
+
     # Priority 0: Clear CME radiation latch-up immediately (actuators freeze at full draw otherwise!)
     if telem["sel_latched"]:
         return {
             "avionics_power_cycle": True,
             "edac_scrub": True,
+            "evade_conjunction": should_evade,
             "duty_cycle": 0.0,
             "enabled": True,
             "heater_kw": 0.0,
             "cryocooler_kw": 0.0,
-            "coolant_loop": "dual",
+            "coolant_loop": best_coolant,
         }
 
     t_bus = telem["bus_temp_k"]
@@ -25,20 +71,11 @@ def step_site(telem, mem):
     full_kw = telem["full_duty_draw_kw"]
     health = telem["health"]
     fault_stress = telem["fault_stress"]
-    loop_a = telem["loop_a_kpa"]
-    loop_b = telem["loop_b_kpa"]
 
-    # Determine healthy coolant loop (isolate breached loop instead of degrading dual!)
-    a_ok = loop_a > 75.0
-    b_ok = loop_b > 75.0
-    if a_ok and b_ok:
-        best_coolant = "dual"
-    elif a_ok:
-        best_coolant = "loop_a"
-    elif b_ok:
-        best_coolant = "loop_b"
-    else:
-        best_coolant = "dual"
+    # Proactive shrapnel & micrometeoroid repair whenever parts and battery are available
+    debris_field = (debris_t >= 2.0) or (coll_risk > 0.25) or debris_anomaly
+    needs_repair = health < 0.995 and telem["inv_structural_parts"] > 0.02 and batt > 0.15
+    repair_kw = 40.0 if (needs_repair and (debris_field or health < 0.95)) else (20.0 if needs_repair else 0.0)
 
     cmd = {
         "enabled": True,
@@ -47,8 +84,9 @@ def step_site(telem, mem):
         "cryocooler_kw": 0.0,
         "coolant_loop": best_coolant,
         "edac_scrub": telem["edac_seu_count"] > 0,
-        "evade_conjunction": telem["collision_risk_pct"] > 0.8,
-        "auto_repair": health < 0.96 and telem["repair_parts_needed_t"] > 0.0 and telem["inv_structural_parts"] > 0.05,
+        "evade_conjunction": should_evade,
+        "auto_repair": needs_repair,
+        "repair_kw": repair_kw,
         "purge_valve_open": telem["stack_fouling"] > 0.14,
         "eds_dust_sweep_kw": 0.0,
         "bakeout_kw": 0.0,
@@ -60,6 +98,10 @@ def step_site(telem, mem):
     flare = telem["flare_active"] or (cme_eta >= 0.0 and cme_eta <= 2.0)
     if flare:
         cmd["duty_cycle"] = 0.15
+
+    # Priority 1.5: Active Debris Conjunction power-preservation guard
+    if (coll_risk > 1.0 or debris_anomaly) and batt < 0.35:
+        cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.25)
 
     # Priority 2: Predictive 14-day Lunar Night SOC budgeting using ticks_to_lighting_change
     gen_kw = solar_kw + nuc_kw
@@ -98,22 +140,30 @@ def step_site(telem, mem):
             frac = clamp((352.0 - t_bus) / 26.0, 0.0, 1.0)
             cmd["duty_cycle"] = min(cmd["duty_cycle"], frac)
 
-    # Priority 4: Controlled Overclocking (duty_cycle up to 1.38x) ONLY when explicitly enabled
-    # after $750 live HITL confirms fault_stress behavior, and station is cool, healthy & power-rich!
+    # Priority 4: Controlled Overclocking (duty_cycle up to 1.48x) ONLY when explicitly enabled,
+    # never during active flare or high-risk conjunction/debris anomaly, and station is cool, healthy & power-rich!
+    # Note: Do NOT block overclock on ambient orbital_debris_t >= 0.5 (e.g. leo_freeflyer 8-10t);
+    # keep evade_conjunction + auto_repair active while still printing at 1.48x!
     overclock_on = ALLOW_OVERCLOCK or bool(mem.get("allow_overclock", False))
+    high_risk_debris = (debris_t >= 15.0) or (coll_risk > 2.5) or debris_anomaly
+    has_cryo = (telem.get("fuel_lox_t", 0.0) + telem.get("fuel_lh2_t", 0.0) + telem.get("fuel_lch4_t", 0.0)) > 0.1
+    max_ull_pre = max(telem["lox_ullage_kpa"], telem["lh2_ullage_kpa"], telem["lch4_ullage_kpa"])
+    cryo_pressure_high = has_cryo and (max_ull_pre >= 188.0)
     if (
         overclock_on
         and (not flare)
+        and (not high_risk_debris)
+        and (not cryo_pressure_high)
         and solar_flux >= 0.5
-        and batt > 0.85
-        and t_bus < 312.0
-        and health > 0.94
-        and fault_stress < 0.25
+        and batt > 0.72
+        and t_bus < 322.0
+        and health > 0.88
+        and fault_stress < 0.35
         and a_ok
         and b_ok
-        and (gen_kw > base_kw + full_kw * 1.35)
+        and (gen_kw > base_kw + full_kw * 1.15)
     ):
-        cmd["duty_cycle"] = 1.38
+        cmd["duty_cycle"] = 1.48
 
     # Priority 5: Thermal-Headroom-Aware Carnot ZBO Cryocooling (prevent > 285 kPa relief venting)
     max_ull = max(telem["lox_ullage_kpa"], telem["lh2_ullage_kpa"], telem["lch4_ullage_kpa"])

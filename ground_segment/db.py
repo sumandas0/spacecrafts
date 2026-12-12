@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import ROOT_DIR
+from .debris import assess_node_debris_risk, parse_cold_impact, parse_debris_event
 
 
 class GroundDB:
@@ -61,11 +62,12 @@ class GroundDB:
         payload_str = json.dumps(data)
 
         with self.conn:
-            self.conn.execute(
+            pkt_cur = self.conn.execute(
                 """INSERT OR IGNORE INTO stream_packets (stream_epoch, seq, tick, kind, payload_json)
                    VALUES (?, ?, ?, ?, ?)""",
                 (epoch, seq, tick, kind, payload_str),
             )
+            is_new_packet = pkt_cur.rowcount > 0
 
             if kind == "telemetry_pulse":
                 self.conn.execute(
@@ -229,6 +231,9 @@ class GroundDB:
                     ),
                 )
             elif kind == "event":
+                sev = str(data.get("severity", "info"))
+                cat = str(data.get("category", "general"))
+                msg = str(data.get("message", ""))
                 self.conn.execute(
                     """INSERT OR IGNORE INTO company_events
                        (stream_epoch, seq, tick, severity, category, message)
@@ -237,11 +242,15 @@ class GroundDB:
                         epoch,
                         seq,
                         tick,
-                        str(data.get("severity", "info")),
-                        str(data.get("category", "general")),
-                        str(data.get("message", "")),
+                        sev,
+                        cat,
+                        msg,
                     ),
                 )
+                if is_new_packet:
+                    deb = parse_debris_event(cat, msg, tick)
+                    if deb is not None:
+                        self._record_debris_event_in_tx(deb)
             elif kind == "dm_received":
                 self.conn.execute(
                     """INSERT OR IGNORE INTO dm_inbox
@@ -449,6 +458,90 @@ class GroundDB:
             (target_node, grace_ticks, current_tick),
         ).fetchone()
         return row is not None
+
+    # ------------------------------------------------------------------
+    # Orbital Debris & Conjunction State ($0 Stream-Derived)
+    # ------------------------------------------------------------------
+
+    def _record_debris_event_in_tx(self, deb: Dict[str, Any]) -> None:
+        node_id = str(deb["node_id"])
+        kind = str(deb["event_kind"])
+        add_t = float(deb.get("debris_added_t", 0.0))
+        add_conj = 1 if kind == "conjunction_avoided" else 0
+        add_coll = 1 if kind in ("kessler_collision", "debris_impact") else 0
+        tick = int(deb.get("tick", 0))
+        summary = str(deb.get("summary", ""))
+        self.conn.execute(
+            """INSERT INTO node_debris_state
+               (node_id, estimated_debris_t, conjunction_count, collision_count,
+                last_event_tick, last_event_kind, last_event_summary, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(node_id) DO UPDATE SET
+                 estimated_debris_t = node_debris_state.estimated_debris_t + excluded.estimated_debris_t,
+                 conjunction_count  = node_debris_state.conjunction_count + excluded.conjunction_count,
+                 collision_count    = node_debris_state.collision_count + excluded.collision_count,
+                 last_event_tick    = MAX(node_debris_state.last_event_tick, excluded.last_event_tick),
+                 last_event_kind    = CASE
+                   WHEN excluded.last_event_tick >= node_debris_state.last_event_tick THEN excluded.last_event_kind
+                   ELSE node_debris_state.last_event_kind END,
+                 last_event_summary = CASE
+                   WHEN excluded.last_event_tick >= node_debris_state.last_event_tick THEN excluded.last_event_summary
+                   ELSE node_debris_state.last_event_summary END,
+                 updated_at         = CURRENT_TIMESTAMP""",
+            (node_id, add_t, add_conj, add_coll, tick, kind, summary),
+        )
+
+    def ingest_cold_impacts(self, impacts: List[Dict[str, Any]]) -> int:
+        """Ingest recent_impacts from a cold /v1/company/state snapshot without double-counting stream events."""
+        recorded = 0
+        seen_ids = set(self.kv_get("ingested_impact_ids", []))
+        new_ids: List[str] = []
+        with self.conn:
+            for imp in impacts or []:
+                imp_id = str(imp.get("id", ""))
+                if imp_id and imp_id in seen_ids:
+                    continue
+                deb = parse_cold_impact(imp)
+                if deb is not None:
+                    # Skip if an event packet for the same (tick, node_id) is already persisted
+                    dup = self.conn.execute(
+                        "SELECT 1 FROM company_events WHERE tick = ? AND message LIKE ? LIMIT 1",
+                        (deb["tick"], f"%{deb['node_id']}%"),
+                    ).fetchone()
+                    if dup is None:
+                        self._record_debris_event_in_tx(deb)
+                        recorded += 1
+                if imp_id:
+                    seen_ids.add(imp_id)
+                    new_ids.append(imp_id)
+        if new_ids:
+            self.kv_set("ingested_impact_ids", sorted(seen_ids)[-500:])
+        return recorded
+
+    def rebuild_debris_state_from_events(self, current_tick: int = 0) -> Dict[str, Dict[str, Any]]:
+        """Recompute node_debris_state deterministically from persisted company_events."""
+        rows = self.conn.execute(
+            "SELECT tick, category, message FROM company_events ORDER BY tick ASC, seq ASC"
+        ).fetchall()
+        with self.conn:
+            self.conn.execute("DELETE FROM node_debris_state")
+            for r in rows:
+                deb = parse_debris_event(r["category"], r["message"], int(r["tick"]))
+                if deb is not None:
+                    self._record_debris_event_in_tx(deb)
+        self.kv_set("debris_state_backfilled", True)
+        return self.get_node_debris_states(current_tick=current_tick)
+
+    def get_node_debris_states(self, current_tick: int = 0) -> Dict[str, Dict[str, Any]]:
+        """Return per-node orbital debris assessments keyed by node_id."""
+        rows = self.conn.execute(
+            "SELECT * FROM node_debris_state ORDER BY estimated_debris_t DESC, conjunction_count DESC"
+        ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            raw = dict(r)
+            out[raw["node_id"]] = assess_node_debris_risk(raw, current_tick=current_tick)
+        return out
 
 
 def parse_assembly_comms_health(asm: Dict[str, Any]) -> Dict[str, Any]:
