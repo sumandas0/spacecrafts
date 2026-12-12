@@ -7,6 +7,7 @@
   node_risk_history     catalog debris and collision risk per node over time
   snapshots             any /v1/company/telemetry or /state body someone already pulled
   forecasts             predictions with a due tick, scored against what actually happened
+  proposals             the advisory queue: ranked bets waiting for a human or the supervisor's owner to decide
 
 Keep this in its own file (default `history.db`), never the live supervisor's database.
 """
@@ -60,6 +61,18 @@ CREATE TABLE IF NOT EXISTS forecasts (
     actual         REAL,
     resolved_tick  INTEGER,
     UNIQUE (made_tick, due_tick, metric, subject, source)
+);
+CREATE TABLE IF NOT EXISTS proposals (
+    key             TEXT PRIMARY KEY,
+    made_tick       INTEGER NOT NULL,
+    updated_tick    INTEGER NOT NULL,
+    source          TEXT    NOT NULL,
+    title           TEXT    NOT NULL,
+    verdict         TEXT    NOT NULL,
+    ev_usd          REAL,
+    cost_usd        REAL,
+    status          TEXT    NOT NULL DEFAULT 'open',
+    details_json    TEXT    NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_forecasts_open ON forecasts (due_tick) WHERE actual IS NULL;
 """
@@ -167,3 +180,40 @@ class HistoryStore:
             "SELECT * FROM forecasts WHERE actual IS NULL AND due_tick <= ? ORDER BY due_tick", (int(up_to_tick),)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- proposal queue -----------------------------------------------
+    PROPOSAL_STATUSES = ("open", "accepted", "rejected", "done", "expired")
+
+    def upsert_proposal(self, key: str, tick: int, source: str, title: str, verdict: str,
+                        ev_usd: Optional[float], cost_usd: Optional[float], details: Dict[str, Any]) -> None:
+        """Refresh a proposal's numbers on every run; a decision already made on it (status) is kept."""
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO proposals (key, made_tick, updated_tick, source, title, verdict, ev_usd, cost_usd, details_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET updated_tick = excluded.updated_tick, source = excluded.source,
+                     status = CASE WHEN proposals.status = 'expired' THEN 'open' ELSE proposals.status END,
+                     title = excluded.title, verdict = excluded.verdict, ev_usd = excluded.ev_usd,
+                     cost_usd = excluded.cost_usd, details_json = excluded.details_json""",
+                (key, int(tick), int(tick), source, title, verdict, ev_usd, cost_usd, json.dumps(_scrub(details))),
+            )
+
+    def expire_stale_proposals(self, tick: int) -> int:
+        """Undecided proposals the latest run no longer makes are marked expired, not left looking current."""
+        with self.conn:
+            return self.conn.execute(
+                "UPDATE proposals SET status = 'expired' WHERE status = 'open' AND updated_tick < ?", (int(tick),)).rowcount
+
+    def set_proposal_status(self, key: str, status: str) -> bool:
+        if status not in self.PROPOSAL_STATUSES:
+            raise ValueError(f"status must be one of {self.PROPOSAL_STATUSES}")
+        with self.conn:
+            return self.conn.execute("UPDATE proposals SET status = ? WHERE key = ?", (status, key)).rowcount > 0
+
+    def proposals(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Costed proposals by expected value, then uncosted probes."""
+        rows = self.conn.execute(
+            "SELECT * FROM proposals WHERE (? IS NULL OR status = ?) ORDER BY ev_usd IS NULL, ev_usd DESC, key",
+            (status, status),
+        ).fetchall()
+        return [dict(r, details=json.loads(r["details_json"])) for r in rows]

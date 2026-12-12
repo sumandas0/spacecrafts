@@ -66,7 +66,8 @@ DEBRIS_SMOOTHING_T = 10.0
 
 def wear_estimate(node_id: str, debris_t: Dict[str, float], observed_wear: Dict[str, float]) -> float:
     """Health lost per tick at a node. Measured where we have stations; otherwise scaled by debris
-    from the measured node with the least debris:
+    from the measured node whose debris load is closest (a lunar-orbit reading says little about a
+    debris field, and the reverse):
 
         wear(node) = wear(ref) * (10 + debris(node)) / (10 + debris(ref))
 
@@ -78,7 +79,8 @@ def wear_estimate(node_id: str, debris_t: Dict[str, float], observed_wear: Dict[
         return observed_wear[node_id]
     if not observed_wear:
         return 0.0025
-    ref = min(observed_wear, key=lambda n: debris_t.get(n, 0.0))
+    here = debris_t.get(node_id, 0.0)
+    ref = min(observed_wear, key=lambda n: (abs(debris_t.get(n, 0.0) - here), n))
     scale = (DEBRIS_SMOOTHING_T + debris_t.get(node_id, 0.0)) / (DEBRIS_SMOOTHING_T + debris_t.get(ref, 0.0))
     return observed_wear[ref] * scale
 

@@ -32,6 +32,8 @@ uv run --no-sync python tools/advise.py transfer leo_return geo_ring
 uv run --no-sync python tools/history.py record          # leave running; writes history.db (never the supervisor DB)
 uv run --no-sync python tools/history.py report
 uv run --no-sync python tools/advise.py --db history.db power-sats
+uv run --no-sync python tools/advise.py --db history.db bets      # frontier scan + sized, ranked proposal queue (advisory)
+uv run --no-sync python tools/advise.py --db history.db queue --accept power-sats:geo_ring
 
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"

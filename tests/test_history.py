@@ -220,3 +220,107 @@ def test_history_cli_and_advise_integration(tmp_path: Path, capsys: Any, monkeyp
     logged = {(r["metric"], r["subject"]) for r in s.open_forecasts(10**9)}
     s.close()
     assert {("sector_price", "beamed_energy"), ("node_wear", "leo_return"), ("income_per_tick", "company")} <= logged
+
+
+# ---- portfolio, frontier scout and the proposal queue -------------------
+
+def test_portfolio_sizes_bets_by_treasury_rules() -> None:
+    from ground_segment.advisors import portfolio as pf
+    rich, poor = pf.Treasury(5_000_000.0), pf.Treasury(600_000.0)
+    assert rich.fortress_usd == 1_000_000.0 and rich.spendable_usd == 4_000_000.0 and rich.unproven_cap_usd == 750_000.0
+    assert pf.Treasury(10_000_000.0).fortress_usd == 2_000_000.0 and poor.spendable_usd == 0.0
+
+    def bet(cost: Any, gain: Any, **kw: Any) -> pf.Bet:
+        return pf.Bet(key=kw.pop("key", "b"), title="t", source="test", cost_usd=cost, gain_usd_per_tick=gain,
+                      p_success=kw.pop("p", 0.5), **kw)
+
+    s = pf.size_bet(bet(500_000.0, 2_000.0, ticks_to_revenue=100), rich, 1_100)
+    assert s.earning_ticks == 1_000 and s.ev_usd == pytest.approx(500_000.0) and s.win_usd == pytest.approx(1_500_000.0)
+    assert s.breakeven_p == pytest.approx(0.25) and s.payback_ticks == pytest.approx(250.0) and s.funding == "cash"
+    assert pf.size_bet(bet(900_000.0, 5_000.0), rich, 1_000).funding == "too big"            # unproven: over 15% of cash
+    assert pf.size_bet(bet(900_000.0, 5_000.0, proven=True), rich, 1_000).funding == "cash"
+    assert pf.size_bet(bet(500_000.0, 100.0), rich, 1_000).verdict.startswith("SKIP")
+    assert pf.size_bet(bet(None, None), rich, 1_000).verdict.startswith("PROBE")
+    # At the fortress: borrow only for a proven bet that pays back inside a third of the time left.
+    assert pf.size_bet(bet(900_000.0, 5_000.0, proven=True, p=0.9), poor, 1_000).funding == "credit"
+    assert pf.size_bet(bet(900_000.0, 1_500.0, proven=True, p=0.9), poor, 1_000).verdict.startswith("WAIT")
+    ranked = pf.rank([bet(None, None, key="probe"), bet(100_000.0, 500.0, key="small"), bet(500_000.0, 2_000.0, key="big")], rich, 1_000)
+    assert [r.bet.key for r in ranked] == ["big", "small", "probe"]
+    assert pf.growth_needed_usd_per_tick(2e6, 1_000.0, 12e6, 6_000.0, 1_000) == pytest.approx(15_000.0)
+    assert pf.growth_needed_usd_per_tick(12e6, 6_000.0, 2e6, 1_000.0, 1_000) == 0.0
+
+
+def test_frontier_reads_open_markets_quiet_orbits_and_the_race(store: HistoryStore) -> None:
+    from ground_segment.advisors import frontier
+    _fill(store)
+    for tick, supply in ((1000, 10.0), (1100, 40.0)):
+        m = _macro(tick, 460.0 if tick == 1000 else 400.0, supply)
+        m["sectors"]["zero_g_manufacturing"] = {"clearing_price_usd": 175_000.0, "base_price_usd": 175_000.0,
+                                                "tick_world_supply": 0.0, "demand_capacity": 90.0}
+        store.record_macro(m)
+        store.record_leaderboard(_board(tick, 4e6 + 10.0 * (tick - 1000), 5e6 + 90.0 * (tick - 1000)))
+        store.record_node_risk({"tick": tick, "nodes": [
+            {"id": "leo_return", "kind": "orbital", "orbital_debris_t": 41.0, "collision_risk_pct": 100.0},
+            {"id": "geo_ring", "kind": "orbital", "orbital_debris_t": 3.7, "collision_risk_pct": 6.0}]})
+    markets = frontier.open_markets(store)
+    assert [m.sector for m in markets] == ["zero_g_manufacturing", "beamed_energy"]
+    zg = markets[0]
+    assert zg.uncontested and zg.fill == 0.0 and zg.price_after_adding(1.0) == pytest.approx(175_000.0 / (1 + 0.65 / 90.0))
+    assert not markets[1].uncontested and markets[1].price_change_per_100_ticks == pytest.approx(-60.0)
+    assert [o["node_id"] for o in frontier.quiet_orbits(store)] == ["geo_ring"]
+    board = store.conn.execute("SELECT company_id, name FROM leaderboard_history WHERE tick = 1100 ORDER BY rank").fetchall()
+    us = next(r["company_id"] for r in board if r["name"] == "Us")
+    race = frontier.race(store, us, match_ticks=2_100)
+    assert race and race.leader_name == "Rival" and race.our_rank == 2 and race.ticks_remaining == 1_000
+    assert race.gap_usd == pytest.approx(1_008_000.0) and race.growth_needed_usd_per_tick == pytest.approx(1_008.0 + 80.0)
+    assert frontier.race(store, "co-nobody") is None
+    assert frontier.failing_stations(store, below_health=0.0) == []
+
+
+def test_proposal_queue_refreshes_numbers_but_keeps_decisions(store: HistoryStore) -> None:
+    store.upsert_proposal("power-sats:geo_ring", 1000, "scout", "3 sats", "SHRINK", 1e6, 9e5, {"team_hash": "sr-x", "a": 1})
+    store.upsert_proposal("open-market:rare_metals", 1000, "frontier", "probe", "PROBE", None, None, {})
+    assert [p["key"] for p in store.proposals()] == ["power-sats:geo_ring", "open-market:rare_metals"]
+    assert store.proposals()[0]["details"] == {"a": 1}                       # credentials never stored
+    assert store.set_proposal_status("power-sats:geo_ring", "accepted") and not store.set_proposal_status("nope", "done")
+    with pytest.raises(ValueError):
+        store.set_proposal_status("power-sats:geo_ring", "launched")
+    store.upsert_proposal("power-sats:geo_ring", 1050, "scout", "3 sats", "GO", 2e6, 9e5, {})
+    p = store.proposals("accepted")[0]
+    assert (p["status"], p["verdict"], p["ev_usd"], p["made_tick"], p["updated_tick"]) == ("accepted", "GO", 2e6, 1000, 1050)
+    assert [q["key"] for q in store.proposals("open")] == ["open-market:rare_metals"]
+    # A proposal the newest run stops making expires; an accepted one is left alone; it reopens if proposed again.
+    assert store.expire_stale_proposals(1050) == 1 and store.proposals("expired")[0]["key"] == "open-market:rare_metals"
+    assert store.proposals("accepted")[0]["key"] == "power-sats:geo_ring"
+    store.upsert_proposal("open-market:rare_metals", 1060, "frontier", "probe", "PROBE", None, None, {})
+    assert store.proposals("open")[0]["key"] == "open-market:rare_metals"
+
+
+def test_bets_cli_builds_a_queue_offline(tmp_path: Path, capsys: Any, monkeypatch: Any) -> None:
+    monkeypatch.setattr(advise, "ENV_FILE", tmp_path / ".env")
+    db = str(tmp_path / "history.db")
+    s = HistoryStore(db)
+    _fill(s)
+    m = _macro(1119, 400.0, 40.0)
+    m["sectors"]["rare_metals"] = {"clearing_price_usd": 105_000.0, "base_price_usd": 105_000.0,
+                                   "tick_world_supply": 0.0, "demand_capacity": 190.0}
+    s.record_macro(m)
+    s.close()
+    catalog = json.loads((Path(__file__).parent / "fixtures" / "advisor_catalog_min.json").read_text())
+    inputs = {"whoami": {"tick": 1119, "home_spaceport_id": "earth_mojave", "company_id": "co-1", "cash_usd": 3_000_000.0},
+              "packets": [], "catalog": catalog, "macro": m, "health": {"default_match_ticks": 10_080}}
+    f = tmp_path / "inputs.json"
+    f.write_text(json.dumps(inputs))
+    assert advise.main(["--inputs-file", str(f), "--db", db, "--scan-ticks", "8", "--json", "bets"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["treasury"]["spendable_usd"] == 2_000_000.0 and out["treasury"]["unproven_cap_usd"] == 450_000.0
+    keys = [q["key"] for q in out["queue"]]
+    assert "open-market:rare_metals" in keys and keys.index("open-market:rare_metals") == len(keys) - 1
+    costed = [q for q in out["queue"] if q["ev_usd"] is not None]
+    assert costed == sorted(costed, key=lambda q: -q["ev_usd"])
+    assert all(q["details"]["bet"]["first_test"] and q["details"]["bet"]["kill_condition"] for q in out["queue"])
+    assert advise.main(["--db", db, "queue", "--reject", "open-market:rare_metals"]) == 0
+    assert "[rejected] open-market:rare_metals" in capsys.readouterr().out
+    assert advise.main(["--inputs-file", str(f), "--db", db, "--scan-ticks", "8", "bets"]) == 0
+    text = capsys.readouterr().out
+    assert "[rejected] open-market:rare_metals" in text and "Advisory only" in text
