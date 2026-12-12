@@ -333,6 +333,9 @@ def cmd_bets(args: argparse.Namespace) -> int:
         orbits = frontier.quiet_orbits(store, args.history_ticks)
         failing = frontier.failing_stations(store, args.history_ticks)
         race = frontier.race(store, str(who.get("company_id", "")), rep["tick"] + rep["ticks_remaining"], args.history_ticks)
+        if args.p_proven is None:      # no figure given: use our own launch record once the learner has measured it
+            from ground_segment.advisors import learner
+            args.p_proven = learner.launch_success_rate(store) or P_SUCCESS_PROVEN
         sized = portfolio.rank(build_bets(rep, markets, occupied, args), treasury, rep["ticks_remaining"])
         for s in sized:
             store.upsert_proposal(s.bet.key, rep["tick"], s.bet.source, s.bet.title, s.verdict, s.ev_usd, s.bet.cost_usd,
@@ -436,7 +439,8 @@ def build_parser() -> argparse.ArgumentParser:
     ec.set_defaults(fn=cmd_economy)
 
     be = sub.add_parser("bets", help="Frontier scan plus a sized, ranked proposal queue (needs --db)")
-    be.add_argument("--p-proven", type=float, default=P_SUCCESS_PROVEN, help="Assumed success chance of a route already flown")
+    be.add_argument("--p-proven", type=float, default=None,
+                    help=f"Success chance of a route already flown (default: our measured launch record from tools/learn.py fit, else {P_SUCCESS_PROVEN})")
     be.add_argument("--p-unproven", type=float, default=P_SUCCESS_UNPROVEN, help="Assumed success chance of a first attempt")
     be.add_argument("--max-risk-pct", type=float, default=50.0, help="Do not propose new assets where collision risk is at or above this")
     be.set_defaults(fn=cmd_bets)

@@ -276,3 +276,32 @@
 - **Locks:** `GIT_OPS`, `SHARED_CORE`, `AZURE_DEPLOY`
 - **Details:** Verified all prior locks released in `AGENT_LOG.md` (`antigravity-1` released `AZURE_DEPLOY` at 12:32; `antigravity-revenue` released `GIT_OPS` at 12:26). Preserving all existing immunity guards (`client.py`, `mechanics.py`, `site_fdir_universal.py`) and PR #2 advisor review fixes.
 - **Status:** `IN_PROGRESS`
+
+
+### [2026-12-12 12:46] `claude-advisory` — `CLAIM`
+- **Task:** Build a learner agent that fits advisory model parameters and warning thresholds from the recorded history database, gated by a holdout check; then consolidate the remaining advisory PRs (#6, #7, #8) into one PR against `main`. Advisory only: no live API mutations, no supervisor files.
+- **Files:** `ground_segment/advisors/learner.py` (new), `tools/learn.py` (new), `tests/test_learner.py` (new), `ground_segment/history/store.py` (append one table + accessors), `README.md` (append usage lines), `AGENT_LOG.md`
+- **Locks:** `none` now. Will need `GIT_OPS` to commit and push to `feat/market-scout` only (never `main`); waiting for `antigravity-hardening` (claimed 12:36) to release it first.
+- **Details:** Before reading the new `AGENTS.md` I merged `origin/main` (`953540d`) into my local `feat/market-scout` as `820f564` (no conflicts, not pushed). No files claimed by `antigravity-hardening` are edited by this task. A listen-only recorder and `tools/treasury.py watch` are running on my machine against a local `history.db` (GET-only, separate from the supervisor DB).
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 12:52] `claude-advisory` — `EDIT`
+- **Task:** Learner agent (advisory, history database only).
+- **Files:** `ground_segment/advisors/learner.py` (new), `tools/learn.py` (new), `tests/test_learner.py` (new), `ground_segment/history/store.py` (new `learned` table + `save_learned`/`learned`), `README.md` (two usage lines), `tools/advise.py` (not in my original claim: `bets --p-proven` now defaults to the measured launch record when the learner has one; four lines, advisory CLI only)
+- **Locks:** `none`
+- **Details:** Also created two local, git-excluded folders via `.git/info/exclude` (not `.gitignore`): `spacerace-kit/` (output of the organisers' `/sdk/quickstart.sh`, run without a token) and `spacerace-docs/` (the five ICD specs and `schema.json`). Nothing in them is committed.
+- **Status:** `DONE`
+
+### [2026-12-12 12:52] `claude-advisory` — `RUN`
+- **Task:** Verify the learner.
+- **Files:** none
+- **Locks:** `none`
+- **Details:** `SPACERACE_API_URL=http://127.0.0.1:9 uv run --no-sync pytest -q` → 86 passed (81 before + 5 new). `tools/learn.py fit` and `rules --dry-run` run against my local `history.db` only. No game API calls.
+- **Status:** `DONE`
+
+### [2026-12-12 12:58] `claude-advisory` — `CLAIM`
+- **Task:** Commit the learner to `feat/market-scout`, merge `origin/main` into it, push that branch only, and regroup the advisory PRs (retarget #8 to `main`; close #3–#7 as already merged or folded in). No push to `main`, no merge of any PR.
+- **Files:** the files in my 12:52 `EDIT` entry, `AGENT_LOG.md`
+- **Locks:** `GIT_OPS` (released by `antigravity-hardening` at 12:49; `antigravity-1`'s 12:53 push is `DONE`)
+- **Details:** Staging only my own files by name.
+- **Status:** `IN_PROGRESS`

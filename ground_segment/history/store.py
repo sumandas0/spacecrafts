@@ -111,6 +111,14 @@ CREATE TABLE IF NOT EXISTS market_feeds (
     body_json  TEXT    NOT NULL,
     PRIMARY KEY (tick, kind)
 );
+CREATE TABLE IF NOT EXISTS learned (
+    name         TEXT PRIMARY KEY,
+    value        REAL,
+    n            INTEGER NOT NULL,
+    adopted      INTEGER NOT NULL,
+    made_tick    INTEGER NOT NULL,
+    detail_json  TEXT    NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_forecasts_open ON forecasts (due_tick) WHERE actual IS NULL;
 """
 
@@ -316,3 +324,15 @@ class HistoryStore:
     def latest_market_feed(self, kind: str) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT tick, body_json FROM market_feeds WHERE kind = ? ORDER BY tick DESC LIMIT 1", (kind,)).fetchone()
         return {"tick": int(row["tick"]), "body": json.loads(row["body_json"])} if row else None
+
+    # ---- learned facts and models -------------------------------------
+    def save_learned(self, name: str, value: Optional[float], n: int, adopted: bool, tick: int, detail: Dict[str, Any]) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO learned VALUES (?, ?, ?, ?, ?, ?)",
+                              (name, value, int(n), int(bool(adopted)), int(tick), json.dumps(detail)))
+
+    def learned(self, name: Optional[str] = None) -> Any:
+        """One learned row by name (or None), or all rows when no name is given."""
+        rows = self.conn.execute("SELECT * FROM learned WHERE (? IS NULL OR name = ?) ORDER BY name", (name, name)).fetchall()
+        out = [dict(r, detail=json.loads(r["detail_json"])) for r in rows]
+        return (out[0] if out else None) if name is not None else out
