@@ -140,6 +140,12 @@ def step_site(telem, mem):
             frac = clamp((352.0 - t_bus) / 26.0, 0.0, 1.0)
             cmd["duty_cycle"] = min(cmd["duty_cycle"], frac)
 
+    # Priority 3.5: Health-Degraded Radiator Protection
+    # Below 70% health radiator rejection drops linearly; shed duty early so damaged stations never hit 395K runaway!
+    if health < 0.70:
+        health_duty_cap = clamp((health - 0.35) / 0.35, 0.0, 1.0)
+        cmd["duty_cycle"] = min(cmd["duty_cycle"], health_duty_cap)
+
     # Priority 4: Controlled Overclocking (duty_cycle up to 1.48x) ONLY when explicitly enabled,
     # never during active flare or high-risk conjunction/debris anomaly, and station is cool, healthy & power-rich!
     # Note: Do NOT block overclock on ambient orbital_debris_t >= 0.5 (e.g. leo_freeflyer 8-10t);

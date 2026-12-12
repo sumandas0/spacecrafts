@@ -240,3 +240,39 @@
 - **Locks:** `GIT_OPS` (released)
 - **Details:** Zero merge conflicts with PR #2 (`c6fdb8e`), full merged test suite `47/47` PASS. Pushing `main` directly to `origin/main`.
 - **Status:** `RELEASED`
+
+
+### [2026-12-12 12:27] `antigravity-1` — `CLAIM`
+- **Task:** Build & deploy 5-Layer Self-Sustaining Immunity Architecture (Central `TreasuryGuard` + in-flight spend ledger + pre-launch plane-change payload guard in `client.py`; Orphan Stage Reaper + Shipyard/Fabricator priority-0 repair + avionics resupply buffer + health-aware thermal derating in `mechanics.py`; health-aware radiator derating in `flight_sw/site_fdir_universal.py`; comprehensive regression suite in `tests/test_self_sustaining_immunity.py`) and deploy single-replica update to Azure.
+- **Files:** `ground_segment/client.py`, `ground_segment/mechanics.py`, `flight_sw/site_fdir_universal.py`, `tests/test_self_sustaining_immunity.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `AZURE_DEPLOY`
+- **Details:** All locks and target files confirmed free in `AGENT_LOG.md` (`antigravity-revenue` released `GIT_OPS` at 12:26). Live cash crossed `$1,073,763` (`T2071`).
+- **Status:** `IN_PROGRESS`
+
+
+### [2026-12-12 12:32] `antigravity-1` — `DEPLOY`
+- **Task:** Deployed 5-Layer Self-Sustaining Immunity Architecture to Azure Container App `spacerace-ground-segment`.
+- **Files:** `ground_segment/client.py`, `ground_segment/mechanics.py`, `flight_sw/site_fdir_universal.py`, `tests/test_self_sustaining_immunity.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `AZURE_DEPLOY`
+- **Details:**
+  - Verified `51/51` unit & simulation tests PASS (`11.94s`), including 4 new regression tests in `tests/test_self_sustaining_immunity.py`.
+  - Built & pushed `acrbluehatsswarm36899.azurecr.io/ground-segment:v20261212203050` (`linux/amd64`, digest `sha256:6d40dd627c08971802c3be5048a92da2a734cf5d2757bcd2bf2603bc2161d35e`, log: `agent_logs/20261212-1230_antigravity-1_self-sustaining-deploy.log`).
+  - Updated `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`, `FORTRESS_RESERVE_USD=1000000`, `ENABLE_SITE_OVERCLOCK=true`) → revision **`spacerace-ground-segment--0000017`** (`100%` traffic).
+  - Verified live `/status` at `T2205`: `healthy: true`, `dropped_gaps: 0`, `fortress_reserve_usd: 1000000.0`, `active_workflows: 0`.
+  - Verified live incremental debt paydown working automatically: `cash_usd = $1,095,527` (`>= $1.05M` Fortress), `NEV` climbed to **`$1,628,700`** (`T2206`).
+- **Status:** `DONE`
+
+### [2026-12-12 12:32] `antigravity-1` — `DONE`
+- **Task:** Complete 5-Layer Self-Sustaining Immunity Architecture implementation, verification (`51/51` PASS), Azure deploy (`--0000017`), and lock release.
+- **Files:** `ground_segment/client.py`, `ground_segment/mechanics.py`, `flight_sw/site_fdir_universal.py`, `tests/test_self_sustaining_immunity.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `AZURE_DEPLOY` (released)
+- **Details:** All claimed files and `AZURE_DEPLOY` lock released cleanly.
+- **Status:** `RELEASED`
+
+
+### [2026-12-12 12:36] `antigravity-hardening` — `CLAIM`
+- **Task:** Sync `antigravity-1`'s already-deployed 5-Layer Self-Sustaining Immunity changes to `main`, merge `main` into PR #5 (`feat/postmortem`), wire PR #5's replay-tested post-mortem rules + fleet concentration anti-wipeout guard directly into the live autonomous supervisor (`fast_loop.py`, `mechanics.py`, `board.py`, `explorator.py`, `dashboard.py`, `local_mcp.py`, `advisors/postmortem.py`), run full pytest suite, update & merge PR #5 into `main`, and deploy to Azure.
+- **Files:** `ground_segment/advisors/postmortem.py`, `ground_segment/fast_loop.py`, `ground_segment/mechanics.py`, `ground_segment/board.py`, `ground_segment/explorator.py`, `ground_segment/local_mcp.py`, `ground_segment/dashboard.py`, `tests/test_postmortem.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `GIT_OPS`, `SHARED_CORE`, `AZURE_DEPLOY`
+- **Details:** Verified all prior locks released in `AGENT_LOG.md` (`antigravity-1` released `AZURE_DEPLOY` at 12:32; `antigravity-revenue` released `GIT_OPS` at 12:26). Preserving all existing immunity guards (`client.py`, `mechanics.py`, `site_fdir_universal.py`) and PR #2 advisor review fixes.
+- **Status:** `IN_PROGRESS`

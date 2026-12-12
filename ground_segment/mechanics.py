@@ -117,6 +117,11 @@ class EngineeringRepairSwarm:
         self.nodes_out_of_spares: Dict[str, int] = {
             str(k): int(v) for k, v in (self.db.kv_get("nodes_out_of_spares", {}) or {}).items()
         }
+        self.nodes_need_avionics: Dict[str, int] = {
+            str(k): int(v) for k, v in (self.db.kv_get("nodes_need_avionics", {}) or {}).items()
+        }
+        # First-seen tick for idle spent launch stages off-Earth (Orphan Stage Reaper)
+        self._stage_first_seen_tick: Dict[str, int] = {}
 
         # Rolling repair & parts consumption telemetry
         stats = self.db.kv_get("eng_repair_stats", {}) or {}
@@ -204,6 +209,9 @@ class EngineeringRepairSwarm:
             if spares_node and spares_node != "__UNKNOWN__":
                 self.nodes_out_of_spares[spares_node] = rec_tick
                 spares_changed = True
+                if "avionics" in low:
+                    self.nodes_need_avionics[spares_node] = rec_tick
+                    self.db.kv_set("nodes_need_avionics", self.nodes_need_avionics)
                 if current_tick - self._last_alert_tick.get(f"nospares:{spares_node}", -999) >= 30:
                     self._last_alert_tick[f"nospares:{spares_node}"] = current_tick
                     self.db.log_agent_decision(
@@ -213,6 +221,11 @@ class EngineeringRepairSwarm:
                         f"Node {spares_node} ran out of structural_parts; pausing repair spam & triggering engineering spares resupply!",
                         {"node_id": spares_node},
                     )
+            elif "avionics" in low and "repair" in low:
+                av_node = self._infer_node_from_text(summary)
+                if av_node:
+                    self.nodes_need_avionics[av_node] = rec_tick
+                    self.db.kv_set("nodes_need_avionics", self.nodes_need_avionics)
 
         if robotic_changed:
             self.db.kv_set("nodes_without_robotic_repair", self.nodes_without_robotic_repair)
@@ -254,6 +267,7 @@ class EngineeringRepairSwarm:
                 self._asm_nodes[aid] = nid
 
         await self._triage_and_repair(telem)
+        await self._reap_orphan_stages(telem)
         await self._stabilize_stressed_assets(telem)
         self._publish_status(telem)
 
@@ -275,8 +289,9 @@ class EngineeringRepairSwarm:
         tick = int(telem["tick"])
         debris_states = self.db.get_node_debris_states(current_tick=tick)
         scrap_actions: List[Dict[str, Any]] = []
-        # Tuples of (tier, health, dh_per_tick, assembly_id, node_id)
-        repair_candidates: List[Tuple[int, float, float, str, str]] = []
+        # Tuples of (tier, role_priority, health, dh_per_tick, assembly_id, node_id)
+        # role_priority: 0 for hub robotic cores (shipyard/fabricator/repair_tender/rover), 1 for all others
+        repair_candidates: List[Tuple[int, int, float, float, str, str]] = []
 
         for asm in telem.get("assemblies", []):
             if asm.get("in_transit"):
@@ -353,11 +368,14 @@ class EngineeringRepairSwarm:
                 cooldown = 3
 
             if tick - self._last_repair_tick.get(aid, -999) >= cooldown:
-                repair_candidates.append((tier, h, dh_per_tick, aid, node_id))
+                lbl = str(asm.get("label", "")).lower()
+                is_robotic_core = any(tok in lbl for tok in ("shipyard", "fabricator", "repair_tender", "rover"))
+                role_priority = 0 if is_robotic_core else 1
+                repair_candidates.append((tier, role_priority, h, dh_per_tick, aid, node_id))
 
-        # Sort repairs by highest urgency first: lowest tier, lowest health, fastest decline
-        repair_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        repair_actions = [{"kind": "repair_assembly", "assembly_id": item[3]} for item in repair_candidates]
+        # Sort repairs by highest urgency first: lowest tier, robotic core first, lowest health, fastest decline
+        repair_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        repair_actions = [{"kind": "repair_assembly", "assembly_id": item[4]} for item in repair_candidates]
 
         batch = (scrap_actions + repair_actions)[:64]
         if not batch:
@@ -386,6 +404,63 @@ class EngineeringRepairSwarm:
             scrapped_n,
             tick,
         )
+
+    async def _reap_orphan_stages(self, telem: Dict[str, Any]) -> None:
+        """Auto-scrap unowned spent upper stages off-Earth before they overheat and shatter into Kessler debris."""
+        tick = int(telem["tick"])
+        owned_ids = set()
+        for wf in self.db.list_workflows(active_only=True):
+            ctx = wf.get("context") or {}
+            for k in ("mk2_id", "mk1_id", "launcher_id", "tug_id"):
+                val = ctx.get(k)
+                if val:
+                    owned_ids.add(str(val))
+
+        reap_actions: List[Dict[str, Any]] = []
+        active_stage_ids = set()
+        for asm in telem.get("assemblies", []):
+            if asm.get("in_transit"):
+                continue
+            aid = str(asm.get("assembly_id", ""))
+            nid = str(asm.get("node_id", ""))
+            lbl = str(asm.get("label", "")).lower()
+            if not aid or nid.startswith("earth"):
+                continue
+            if not (lbl.startswith("mk2_") or lbl.startswith("mk1_")):
+                continue
+            active_stage_ids.add(aid)
+            if aid in owned_ids:
+                continue
+            first_t = self._stage_first_seen_tick.setdefault(aid, tick)
+            temp_raw = asm.get("bus_temp_k")
+            temp_k = float(temp_raw) if temp_raw is not None else 0.0
+            info = parse_assembly_comms_health(asm)
+            h = float(info["health"]) if info["health"] is not None else 1.0
+            if (
+                (tick - first_t >= 5 or temp_k >= 350.0 or h < 0.80)
+                and tick - self._last_scrap_tick.get(aid, -999) >= 5
+            ):
+                reap_actions.append({"kind": "scrap_assembly", "assembly_id": aid})
+
+        # Prune departed/scrapped stages from tracker
+        for stale_id in list(self._stage_first_seen_tick.keys()):
+            if stale_id not in active_stage_ids:
+                self._stage_first_seen_tick.pop(stale_id, None)
+
+        if not reap_actions:
+            return
+        key = f"eng-reap-stages:{tick}"
+        if not self.db.has_dispatched(key):
+            await self.client.dispatch_actions(key, reap_actions[:64], workflow_id="eng-reap", current_tick=tick)
+            for act in reap_actions[:64]:
+                self._last_scrap_tick[str(act["assembly_id"])] = tick
+            self.db.log_agent_decision(
+                tick,
+                "mechanics",
+                "orphan_stage_reaped",
+                f"Auto-scrapped {len(reap_actions)} orphan spent upper stage(s) for free structural_parts before Kessler shattering",
+                {"assemblies": [a["assembly_id"] for a in reap_actions[:10]]},
+            )
 
     # ------------------------------------------------------------------
     # Worker 2: Thermal, Power & Rapid-Wear Stabilizer
@@ -427,6 +502,10 @@ class EngineeringRepairSwarm:
             if temp_k is not None and temp_k >= 342.0:
                 target_dc = 0.25 if temp_k >= 355.0 else 0.65
                 reason = f"thermal_guard ({temp_k:.1f}K)"
+            elif h < 0.50:
+                # Below 50% health, degraded radiators risk >395K thermal runaway even before temp spikes
+                target_dc = 0.0
+                reason = f"critical_health_thermal_guard (h={h:.2f})"
             elif h < 0.78 and (no_spares or no_rob or dh_per_tick <= -0.025):
                 target_dc = 0.35 if h < 0.65 else 0.70
                 reason = f"wear_guard (h={h:.2f}, dh={dh_per_tick:+.3f}/t)"
@@ -714,6 +793,16 @@ class EngineeringRepairSwarm:
         if not self._acquire_pad_lease(home_pad, wf_id, tick, ttl=25):
             return
 
+        # Cap leo_freeflyer resupply payload <= 32.2t (Mojave plane-change safety!) and include avionics if needed
+        need_avionics = (tick - self.nodes_need_avionics.get(selected_node, -999)) < 60
+        if selected_node == "leo_freeflyer" and need_tender:
+            spares_t = 15.0 if need_avionics else 16.0
+            silicon_t = 4.0
+        else:
+            spares_t = 20.0
+            silicon_t = 5.0
+        avionics_t = 1.0 if need_avionics else 0.0
+
         self._last_resupply_node_tick[selected_node] = tick
         self.db.kv_set("eng_last_resupply_node_tick", self._last_resupply_node_tick)
         self.db.upsert_workflow(
@@ -725,8 +814,9 @@ class EngineeringRepairSwarm:
                 "target_hub": selected_node,
                 "launch_az_deg": DIRECT_LEO_RESUPPLY_AZIMUTHS[selected_node],
                 "need_tender": need_tender,
-                "spares_t": 20.0,
-                "silicon_t": 5.0,
+                "spares_t": spares_t,
+                "silicon_t": silicon_t,
+                "avionics_t": avionics_t,
             },
             context={"started_tick": tick, "mk2_id": None, "tender_kit_id": None},
             tick=tick,
@@ -789,6 +879,8 @@ class EngineeringRepairSwarm:
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "structural_parts", "delta_tonnes": float(spec["spares_t"])},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "silicon", "delta_tonnes": float(spec["silicon_t"])},
                 ])
+                if float(spec.get("avionics_t", 0.0) or 0.0) > 0.0:
+                    actions.append({"kind": "spot_trade", "node_id": home_pad, "commodity": "avionics", "delta_tonnes": float(spec["avionics_t"])})
                 if need_tender:
                     tender_lbl = f"kit_tender_{tick}"
                     ctx["tender_kit_label"] = tender_lbl
@@ -840,15 +932,18 @@ class EngineeringRepairSwarm:
                 return
             key = f"{wf_id}:launch"
             if not self.db.has_dispatched(key):
+                cargo: Dict[str, float] = {
+                    "structural_parts": float(spec["spares_t"]),
+                    "silicon": float(spec["silicon_t"]),
+                }
+                if float(spec.get("avionics_t", 0.0) or 0.0) > 0.0:
+                    cargo["avionics"] = float(spec["avionics_t"])
                 launch_act: Dict[str, Any] = {
                     "kind": "launch_transit",
                     "assembly_id": ctx["mk2_id"],
                     "destination_node": target_hub,
                     "launch_azimuth_deg": float(spec["launch_az_deg"]),
-                    "cargo": {
-                        "structural_parts": float(spec["spares_t"]),
-                        "silicon": float(spec["silicon_t"]),
-                    },
+                    "cargo": cargo,
                     "weather_override": False,
                 }
                 if need_tender and ctx.get("tender_kit_id"):
