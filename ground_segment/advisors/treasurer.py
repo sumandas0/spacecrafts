@@ -57,10 +57,40 @@ def classify(summary: str) -> Optional[Tuple[str, float, str]]:
     return None
 
 
+def _abandoned_from(store: HistoryStore) -> Dict[int, int]:
+    """For each stream epoch, the tick at which a later epoch restarted. The server sometimes rolls the
+    game back; receipts an old epoch recorded at or after that tick never happened in the game we are in."""
+    starts = store.conn.execute("SELECT stream_epoch e, MIN(tick) t FROM stream_packets GROUP BY stream_epoch").fetchall()
+    first: Dict[int, int] = {}
+    for r in starts:
+        first[int(r["e"])] = min(first.get(int(r["e"]), 10**9), int(r["t"]))
+    return {e: min((t for e2, t in first.items() if e2 > e), default=10**9) for e in first}
+
+
 def _receipts(store: HistoryStore, first: int, last: int, ok: int = 1) -> List[Any]:
-    return store.conn.execute(
-        "SELECT tick, summary FROM action_receipts WHERE ok = ? AND tick BETWEEN ? AND ? ORDER BY tick, seq",
+    rows = store.conn.execute(
+        "SELECT tick, summary, stream_epoch FROM action_receipts WHERE ok = ? AND tick BETWEEN ? AND ? ORDER BY tick, seq",
         (ok, int(first), int(last))).fetchall()
+    if len({r["stream_epoch"] for r in rows}) <= 1:
+        return rows
+    cut = _abandoned_from(store)
+    return [r for r in rows if int(r["tick"]) < cut.get(int(r["stream_epoch"]), 10**9)]
+
+
+SCRAP_WRECK_HEALTH = 0.3        # scrapped below this health, it was a wreck, not a spent stage
+_SCRAPPED = re.compile(r"scrapped '[^']*' \((asm-[\w-]+)\)")
+
+
+def real_losses(store: HistoryStore, pulses: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Assemblies that disappeared, leaving out those that left in transit and those we scrapped while
+    still healthy (spent launch stages). A wreck scrapped for parts is still a loss."""
+    if not pulses:
+        return []
+    scrapped = {m.group(1) for r in _receipts(store, pulses[0]["tick"], pulses[-1]["tick"] + 2)
+                if (m := _SCRAPPED.search(r["summary"]))}
+    return [a for a in postmortem.find_losses(pulses)
+            if not a.get("in_transit")
+            and not (str(a["assembly_id"]) in scrapped and float(a.get("last_health") or 0.0) > SCRAP_WRECK_HEALTH)]
 
 
 def _pulses(store: HistoryStore, first: int, last: int) -> List[Dict[str, Any]]:
@@ -152,9 +182,13 @@ class Burn:
     debt_usd: float
     fortress_usd: float
 
+    repaid_usd_per_tick: float = 0.0
+
     @property
     def net_usd_per_tick(self) -> float:
-        return self.income_usd_per_tick - self.spend_usd_per_tick
+        """Income less spend less loan repayments. Borrowing is left out on purpose: a draw raises cash
+        once but is not income, so counting it would hide a real drain."""
+        return self.income_usd_per_tick - self.spend_usd_per_tick - self.repaid_usd_per_tick
 
     def runway_ticks(self, floor_usd: float) -> Optional[float]:
         """Ticks until cash reaches `floor_usd` at the current net rate; None if cash is not falling."""
@@ -169,7 +203,7 @@ def burn(store: HistoryStore, window_ticks: int = 100) -> Optional[Burn]:
     if led is None:
         return None
     return Burn(led.ticks, led.income_usd / led.ticks, led.total_spend_usd / led.ticks, led.cash_end_usd,
-                led.debt_end_usd, portfolio.Treasury(led.cash_end_usd).fortress_usd)
+                led.debt_end_usd, portfolio.Treasury(led.cash_end_usd).fortress_usd, led.repaid_usd / led.ticks)
 
 
 # ---- where the spend went ---------------------------------------------------
@@ -221,7 +255,7 @@ def spend_by_destination(store: HistoryStore, first_tick: Optional[int] = None, 
     for a in (pulses[-1]["data"].get("assemblies") or []) if pulses else []:
         alive[str(a.get("node_id"))] = alive.get(str(a.get("node_id")), 0) + 1
     lost: Dict[str, int] = {}
-    for a in postmortem.find_losses(pulses):
+    for a in real_losses(store, pulses):
         lost[str(a["node_id"])] = lost.get(str(a["node_id"]), 0) + 1
     rows: Dict[str, Dict[str, Any]] = {}
     for f in flights(store, first, last):
@@ -255,7 +289,7 @@ def asset_writeoffs(store: HistoryStore, first_tick: Optional[int] = None, last_
         ticks = [t for t in by_tick if t <= tick]
         return by_tick[max(ticks)] if ticks else None
 
-    losses = postmortem.find_losses(pulses)
+    losses = real_losses(store, pulses)
     out = []
     for a, b in zip(board, board[1:]):
         pa, pb = at(a["tick"]), at(b["tick"])
@@ -340,7 +374,7 @@ def risk_register(store: HistoryStore, window_ticks: int = 500, value_per_assemb
         for a in postmortem._off_earth(p["data"]):
             exposure[str(a.get("node_id"))] = exposure.get(str(a.get("node_id")), 0) + 1
     lost: Dict[str, int] = {}
-    for a in postmortem.find_losses(pulses):
+    for a in real_losses(store, pulses):
         lost[str(a["node_id"])] = lost.get(str(a["node_id"]), 0) + 1
     now: Dict[str, int] = {}
     for a in postmortem._off_earth(pulses[-1]["data"]):
@@ -500,7 +534,7 @@ def approve_spend(store: HistoryStore, usd: float, destination: str = "", purpos
     if destination:
         pulses = _pulses(store, last - int(window_ticks), last)
         here = [a for a in postmortem._off_earth(pulses[-1]["data"], destination)] if pulses else []
-        gone = sum(1 for a in postmortem.find_losses(pulses) if a["node_id"] == destination)
+        gone = sum(1 for a in real_losses(store, pulses) if a["node_id"] == destination)
         if gone and not here:
             refusals.append(f"{destination} is a lost node: {gone} assemblies lost there in the last {window_ticks} ticks and none left")
         elif gone > len(here):

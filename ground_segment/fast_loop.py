@@ -36,6 +36,7 @@ class DeterministicFastLoop:
         self._stop = asyncio.Event()
         self._last_processed_tick: int = -1
         self._last_receipt_seq: int = 0
+        self._last_receipt_epoch: Optional[int] = None
         self.day0_plan: Optional[Dict[str, Any]] = None
         self.commerce = CommerceDesk(config, db, client)
         self.explorator = ExploratorGuild(config, db, client)
@@ -51,6 +52,9 @@ class DeterministicFastLoop:
         self._published_errors: Optional[Dict[str, Dict[str, Any]]] = None
         self._tick_errors: set[str] = set()
         self._hold_reason: Optional[str] = None
+        # Opt-in durable layer (journaled workflows over the hosted MCP). None unless ENABLE_DURABLE_SWARM is set.
+        from .durable.runtime import DurableRuntime
+        self.durable = DurableRuntime.from_env(config, db, client)
 
     @property
     def _nodes_without_robotic_repair(self) -> Dict[str, int]:
@@ -170,7 +174,11 @@ class DeterministicFastLoop:
         if self._first_tick is None:
             self._first_tick = tick
 
-        # 1. Process all newly arrived verified receipts (drain fully across restarts)
+        # 1. Process all newly arrived verified receipts (drain fully across restarts; reset cursor on epoch bump)
+        cur_epoch = self.db.get_cursor()[0]
+        if self._last_receipt_epoch is not None and cur_epoch != self._last_receipt_epoch:
+            self._last_receipt_seq = 0
+        self._last_receipt_epoch = cur_epoch
         new_receipts: List[Dict[str, Any]] = []
         while True:
             page = self.db.recent_receipts(since_seq=self._last_receipt_seq, limit=200)
@@ -196,6 +204,10 @@ class DeterministicFastLoop:
             return
 
         self._tick_errors = set()
+
+        # 1.1 Durable layer: started in the background and never awaited, so it cannot delay or break this tick.
+        if self.durable is not None:
+            self.durable.kick(tick, telem)
 
         # 1.25 Evaluate replay-tested Post-Mortem Guardrails ($0, deterministic, <1 ms)
         pm_report: Optional[Dict[str, Any]] = None

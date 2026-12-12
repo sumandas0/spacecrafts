@@ -221,7 +221,7 @@ def _base_flight_telem(phase: str, body: BodySpec) -> Dict[str, Any]:
         "alt_m": 0.0,
         "r_m": body.radius_m,
         "body_radius_m": body.radius_m,
-        "body_mu_m3_s2": body.mu_m3_s2,
+        # Not sent by the live server (v18.3+). Keep the twin identical so programs that read it fail here, not in flight.
         "body_g_ms2": body.g0_ms2,
         "gravity_ms2": body.g0_ms2,
         "local_g_ms2": body.g0_ms2,

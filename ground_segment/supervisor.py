@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 
 import uvicorn
@@ -24,6 +25,9 @@ log = logging.getLogger("spacerace.supervisor")
 
 async def run_supervisor(config: GroundConfig) -> None:
     await persistence.restore_snapshot(config)
+    # No-op unless DURABLE_CHECKPOINT_DIR is set: put the last snapshot back if this container has no database yet.
+    from .durable.checkpoint import restore_if_missing
+    restore_if_missing(config.db_path, os.environ.get("DURABLE_CHECKPOINT_DIR") or None)
     db = GroundDB(config.db_path)
     client = SafetyNetClient(config, db)
     ingestor = StreamIngestor(config, db, client)

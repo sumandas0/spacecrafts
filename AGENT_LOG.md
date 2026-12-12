@@ -880,3 +880,87 @@
 - **Locks:** `SHARED_CORE`, `GIT_OPS`, `AZURE_DEPLOY`
 - **Details:** User explicitly directed reviewing, fixing, merging PR #14 and deploying for autonomous infinite growth on new company `co-36901` (`sr-fa493bc2-...`, `$3.89M` cash, `earth_malindi`).
 - **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:24] `claude-advisory` — `DONE`
+- **Task:** Combined the remaining open PRs into PR #14 (`combined/watchdog-notes-mcp-hotfix` → `main`): watchdog (#1), submission notes (#11), hosted-MCP reads for the durable layer (#13) and the ascent hotfix commit from #12. Closed #1, #11, #13 as folded in. #12 left open for its author, with a comment. Nothing merged, nothing pushed to `main`.
+- **Files:** none edited beyond `SUBMISSION_NOTES.md` (checklist) on the combined branch; all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** 121 tests pass offline on the combined branch with the locked dependencies. The hotfix's gate 3 (paid live test stand) and the upload and rebind are NOT done; those need `LIVE_API_ACTIONS`.
+- **Status:** `RELEASED`
+
+### [2026-12-12 13:34] `claude-advisory` — `DONE`
+- **Task:** Fixed the three issues from the PR #10 review in the durable layer, on the PR #14 branch (`combined/watchdog-notes-mcp-hotfix`). Opt-in code only; nothing wired, no live actions, no deploy.
+- **Files:** `ground_segment/durable/engine.py`, `ground_segment/durable/allocator.py`, `ground_segment/durable/checkpoint.py`, `tests/test_durable_swarm.py` (authored by `claude-durable-swarm`, whose claim was `RELEASED` at 13:10); all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** Receipts are matched only after the send (and never twice); workflow ids count attempts, not ticks, and grants and sends are checkpointed at once; failed bids back off and stop after 3 attempts, crashing workflows fail after 5 ticks, granted workflows get a deadline. 6 new tests fail on `main` and pass here; full suite 127 passed offline.
+- **Status:** `RELEASED`
+
+### [2026-12-12 13:48] `claude-advisory` — `DONE`
+- **Task:** Added explorer agents (advisory) to the PR #14 branch: one per region (Earth orbit, Moon, Mars, inner system, asteroids, Jupiter), each ranking destinations by reach, time left after arrival, sunlight, collision risk and hub prices. Catalog is read through the hosted MCP server (`get_catalog`, free).
+- **Files:** `ground_segment/advisors/explorer.py` (new), `tools/explore.py` (new), `tests/test_explorer.py` (new), `README.md` (two usage lines); all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** Uses `ground_segment/trajectory.py` read-only. Also runnable as a durable workflow (`frontier_sweep`), not wired. Full suite 133 passed offline. Live runs used only free reads; no actions, no metered calls.
+- **Status:** `RELEASED`
+
+### [2026-12-12 13:40] `claude-advisory` — `RUN`
+- **Task:** Unattended runner for the advisory swarm (`tools/swarm.py`), started on my machine for the autonomous window. Advisory only: GET-only recorder, watch loop, learner, explorers, bets. No actions, no metered calls, no second supervisor.
+- **Files:** `tools/swarm.py` (new), `tests/test_swarm_runner.py` (new), `README.md` (two usage lines), on the PR #14 branch.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Runs from a separate checkout against my local `history.db`; logs in `agent_logs/swarm/` (git-ignored); status in `swarm_status.json`. Stop it with `pkill -f tools/swarm.py` (it stops its children).
+- **Status:** `DONE`
+
+### [2026-12-12 13:58] `claude-advisory` — `DONE`
+- **Task:** Pre-autonomy review. (1) Fixed ten defects in the advisory agents found by a read-only bug hunt. (2) Wrote `docs/UNATTENDED_RUN_LOOSE_ENDS.md`: loose ends in the live supervisor for the `SHARED_CORE` / `AZURE_DEPLOY` holder. No supervisor file was changed.
+- **Files:** `ground_segment/history/recorder.py`, `ground_segment/advisors/treasurer.py`, `ground_segment/advisors/postmortem.py` (one field in `find_losses`), `tools/treasury.py`, `tools/watchdog.py`, `tools/explore.py`, `tests/test_treasurer.py`, `tests/test_history.py`, `docs/UNATTENDED_RUN_LOOSE_ENDS.md` (new); all released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 141 passed offline. **Read item 1 of the loose-ends file before launches resume:** every launch path binds `ascent_universal_v1` and nothing checks the flight result.
+- **Status:** `RELEASED`
+
+### [2026-12-12 14:02] `claude-advisory` — `DONE`
+- **Task:** Added item 3b (venting tug asm-39991 at `llo_depot`) to `docs/UNATTENDED_RUN_LOOSE_ENDS.md` on the PR #14 branch. Docs only.
+- **Files:** `docs/UNATTENDED_RUN_LOOSE_ENDS.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** From the local recording only; no live calls.
+- **Status:** `RELEASED`
+
+### [2026-12-12 13:49] `claude-advisory` — `CLAIM`
+- **Task:** Wire the opt-in durable layer into the supervisor behind `ENABLE_DURABLE_SWARM` (default off), on the PR #14 branch only. With the flag off the supervisor behaves exactly as before. No deploy, no live actions.
+- **Files:** `ground_segment/durable/runtime.py` (new), `tests/test_durable_runtime.py` (new), `ground_segment/fast_loop.py` (three lines: construct the runtime, kick it once per tick), `ground_segment/supervisor.py` (one line: restore the database from a checkpoint if one is configured), `ground_segment/advisors/explorer.py` (run the sweep off the event loop), `docs/DURABLE_SWARM.md` (append a "Wired" section)
+- **Locks:** `SHARED_CORE` (for the two small edits above), `GIT_OPS` (pushes to the PR #14 branch only)
+- **Details:** No other agent has an active claim on `SHARED_CORE` in `origin/main`'s log (last entries are `DONE`/`RELEASED`).
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:56] `claude-advisory` — `DONE`
+- **Task:** Durable layer wired into the supervisor behind `ENABLE_DURABLE_SWARM` (default off), on the PR #14 branch. Not deployed; no live actions.
+- **Files:** `ground_segment/durable/runtime.py` (new), `tests/test_durable_runtime.py` (new), `ground_segment/fast_loop.py` (+7 lines: construct the runtime; `kick` once per tick after the dry-run check), `ground_segment/supervisor.py` (+4 lines: `restore_if_missing`, a no-op unless `DURABLE_CHECKPOINT_DIR` is set), `ground_segment/advisors/explorer.py` (sweep runs off the event loop), `docs/DURABLE_SWARM.md` ("Wired" section); all released.
+- **Locks:** `SHARED_CORE`, `GIT_OPS` (both released)
+- **Details:** With the flag off `DurableRuntime.from_env` returns `None` and the loop is unchanged; full suite 145 passed offline. One live smoke test used a throwaway database, a client that cannot send, and free hosted-MCP reads only. `deploy_azure.sh` and `config.py` untouched.
+- **Status:** `RELEASED`
+
+### [2026-12-12 14:04] `claude-advisory` — `DONE`
+- **Task:** Closed the self-improvement loop, on the PR #14 branch. (1) `tools/postmortem.py auto`: a new recorded loss is investigated without a person (one Claude call within a budget, plus thresholds learned from the recording), every rule replayed, passing rules adopted in the advisory database; scheduled in `tools/swarm.py`. (2) `ENABLE_SELF_IMPROVE` (default off) in the durable runtime: the supervisor learns node-scoped rules from a new loss in its own database and appends them to `adopted_postmortem_rules`. Not deployed.
+- **Files:** `ground_segment/advisors/learner.py`, `tools/postmortem.py`, `tools/swarm.py`, `ground_segment/durable/runtime.py`, `tests/test_postmortem.py`, `tests/test_durable_runtime.py`, `docs/DURABLE_SWARM.md`, `README.md`; all released. No further edit to `fast_loop.py` or `supervisor.py`.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 148 passed offline. With no flag set the supervisor is unchanged.
+- **Status:** `RELEASED`
+
+### [2026-12-12 14:14] `claude-advisory` — `DONE`
+- **Task:** Income target in the bets agent: `tools/advise.py bets --target-usd-per-tick 15000` (default) shows the gap to the target and the volume each market would need to close it. Advisory only.
+- **Files:** `ground_segment/advisors/frontier.py`, `tools/advise.py`, `tests/test_history.py`, on the PR #14 branch; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 149 passed offline.
+- **Status:** `RELEASED`
+
+### [2026-12-12 14:14] `claude-advisory` — `DONE`
+- **Task:** Three fixes to the opt-in self-improvement path, on the PR #14 branch. (1) New optional rule field `block_node` in `evaluate_live_rules`, so a learned rule closes one node without being critical (no board) and without quarantine. (2) Standing rule: pause expansion 16 ticks after a failed receipt containing `RUD`. (3) Learned rules are exported to `ground_segment/learned_rules.json` and loaded at boot, because the container database is empty after every deploy. All behind `ENABLE_SELF_IMPROVE` (default off) except `block_node`, which is inert unless a rule sets it.
+- **Files:** `ground_segment/advisors/postmortem.py` (3 lines in `evaluate_live_rules`), `ground_segment/durable/runtime.py`, `ground_segment/learned_rules.json` (new), `tools/postmortem.py` (`export`), `tests/test_durable_runtime.py`, `docs/DURABLE_SWARM.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 149 passed offline. Not deployed.
+- **Status:** `RELEASED`
+
+### [2026-12-12 14:23] `claude-advisory` — `DONE`
+- **Task:** Campaign designer (advisory) and a durable `export_campaign` workflow, on the PR #14 branch. Not wired to spend: the workflow only runs if the allocator grants a bid, and `DURABLE_ALLOW_SPEND` is off by default. No live actions.
+- **Files:** `ground_segment/advisors/campaign.py` (new), `ground_segment/durable/export.py` (new), `tools/campaign.py` (new), `tests/test_campaign.py` (new), `ground_segment/durable/runtime.py` (registers the workflow), `README.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 153 passed offline. The workflow mirrors the action shapes of the hand-written biopharma flow in `explorator.py`; the reentry and sale receipt wording is not verified live.
+- **Status:** `RELEASED`

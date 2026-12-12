@@ -269,3 +269,91 @@ def learn_thresholds(store: HistoryStore, first_tick: int, last_tick: int, calm_
         if bt["passes_gate"]:
             rules.append(dict(rule, backtest=bt))
     return sorted(rules, key=lambda r: -r["backtest"]["lead_ticks"])
+
+
+# ---- the loop closed: a new loss is investigated without a person -----------------
+
+def find_new_incident(store: HistoryStore, lookback: int = 400, lead: int = 30, calm: int = 200) -> Optional[Dict[str, Any]]:
+    """The newest recorded loss that no post-mortem has covered yet, as a window to investigate.
+
+    A loss is an off-Earth assembly that disappeared, leaving out departures and healthy vehicles we
+    scrapped ourselves. `lead` ticks before the first loss are the incident; `calm` ticks before that
+    are the baseline a rule must stay quiet in.
+    """
+    first_rec, last, n = store.tick_range()
+    if not n:
+        return None
+    covered = store.conn.execute("SELECT COALESCE(MAX(last_tick), -1) m FROM postmortems").fetchone()["m"]
+    pulses = store.packets(max(first_rec, last - lookback), kinds=["telemetry_pulse"])
+    losses = [a for a in treasurer.real_losses(store, pulses) if int(a["last_tick"]) > int(covered)]
+    if not losses:
+        return None
+    first_loss, last_loss = min(int(a["last_tick"]) for a in losses), max(int(a["last_tick"]) for a in losses)
+    start = max(first_rec, first_loss - lead)
+    return {"first_tick": start, "last_tick": min(last, last_loss + 5), "calm_from_tick": max(first_rec, start - calm),
+            "losses": [{"assembly_id": a["assembly_id"], "label": a["label"], "node_id": a["node_id"],
+                        "last_tick": a["last_tick"]} for a in losses]}
+
+
+def _signal(rule: Dict[str, Any]) -> Tuple[str, str, str]:
+    return (str(rule["kind"]), str(rule.get("node_id") or ""), str(rule.get("pattern") or ""))
+
+
+def investigate_new_loss(store: HistoryStore, ask: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+                         adopt_passing: bool = False, lookback: int = 400, max_model_calls: int = 4) -> Dict[str, Any]:
+    """If a loss was recorded that no post-mortem covers: find causes and rules, replay every rule, store
+    them, and (with `adopt_passing`) adopt those that pass, at most one per signal.
+
+    `ask` is the model call (evidence in, report out). Without it, or if it fails, or once
+    `max_model_calls` automatic calls have been made, the rules come from the recording alone.
+    """
+    import json
+
+    inc = find_new_incident(store, lookback)
+    if inc is None:
+        return {"incident": None}
+    first, last, calm = inc["first_tick"], inc["last_tick"], inc["calm_from_tick"]
+    report: Dict[str, Any] = {"summary": "", "rules": [], "auto": True, "losses": inc["losses"]}
+    model_used, model_error = "none", ""
+    calls = sum(1 for r in store.conn.execute("SELECT report_json FROM postmortems WHERE model NOT IN ('learner', 'none')")
+                if json.loads(r["report_json"]).get("auto"))
+    if ask is None:
+        model_error = "no model configured for this run"
+    elif calls >= max_model_calls:
+        model_error = f"model budget of {max_model_calls} automatic calls used"
+    else:
+        try:
+            answer = ask(postmortem.build_evidence(store, first, last))
+            report.update(answer)
+            report["auto"] = True
+            model_used = str(answer.get("model", "model"))
+        except Exception as exc:  # noqa: BLE001 - no key, no network, a refusal: use the recording alone
+            model_error = repr(exc)[:200]
+    if model_error:
+        report["model_error"] = model_error
+    candidates = [dict(r, origin="model") for r in report.get("rules") or []]
+    seen = {_signal(r) for r in candidates}
+    for r in learn_thresholds(store, first, last, calm):
+        if _signal(r) not in seen:
+            candidates.append(dict({k: v for k, v in r.items() if k != "backtest"}, origin="learner"))
+            seen.add(_signal(r))
+    pm_id = store.add_postmortem(store.tick_range()[1], first, last, model_used, report)
+    in_force = {_signal(r) for r in store.rules("adopted")}
+    rows = []
+    for rule in candidates:
+        bt = postmortem.backtest_rule(store, rule, first, last, calm_from_tick=calm)
+        rule_id = store.add_rule(pm_id, rule, bt)
+        adopted = bool(adopt_passing and bt["passes_gate"] and _signal(rule) not in in_force)
+        if adopted:
+            store.set_rule_status(rule_id, "adopted")
+            in_force.add(_signal(rule))
+        rows.append({"id": rule_id, "kind": rule["kind"], "threshold": float(rule["threshold"]),
+                     "node_id": rule.get("node_id") or "", "pattern": rule.get("pattern") or "",
+                     "title": rule.get("title", ""), "action": rule.get("action", ""), "why": rule.get("why", ""),
+                     "origin": rule["origin"], "passes_gate": bt["passes_gate"], "lead_ticks": bt["lead_ticks"],
+                     "adopted": adopted,
+                     "skipped": "a rule on the same signal is already adopted"
+                                if (adopt_passing and bt["passes_gate"] and not adopted) else ""})
+    return {"incident": inc, "postmortem_id": pm_id, "window": [first, last], "calm_from_tick": calm,
+            "losses": inc["losses"], "model": model_used, "model_error": model_error,
+            "summary": report.get("summary", ""), "rules": rows}

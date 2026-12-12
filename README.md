@@ -23,6 +23,9 @@ uv run python tools/mock_server.py
 SPACERACE_API_URL=http://127.0.0.1:8787 SPACERACE_API_TOKEN=sr-local uv run python -m ground_segment.supervisor
 # Open http://127.0.0.1:8080/
 
+# 5b. Read-only fleet watchdog ($0 endpoints only; safe next to the live supervisor)
+uv run --no-sync python tools/watchdog.py --interval 30
+
 # 5c. Advisory planner: proposals only, $0 read-only inputs (never submits actions)
 uv run --no-sync python tools/advise.py economy
 uv run --no-sync python tools/advise.py power-sats --pad earth_mojave --pad earth_plesetsk
@@ -48,6 +51,12 @@ uv run --no-sync python tools/treasury.py approve --usd 560000 --destination geo
 # 5g. Market scout: contracts we hold, offers to us, parts cheaper in orbit than launched, prices we are undercut on
 uv run --no-sync python tools/market.py scan      # four free GETs, stored; the recorder samples the same feeds
 uv run --no-sync python tools/market.py report    # from the recording only
+uv run --no-sync python tools/postmortem.py auto --adopt-passing   # if a new loss was recorded: investigate, replay the rules, adopt those that pass
+uv run --no-sync python tools/campaign.py --db history.db design   # cost a staged export campaign for the empty Earth markets
+uv run --no-sync python tools/swarm.py run        # run the whole advisory swarm unattended: restarts dead agents, writes swarm_status.json
+uv run --no-sync python tools/swarm.py status     # exit 0 healthy, 1 not healthy, 2 never ran
+uv run --no-sync python tools/explore.py --db history.db sweep          # explorer agents: rank destinations per region (catalog via the hosted MCP server)
+uv run --no-sync python tools/explore.py --db history.db sweep --post   # also queue the best probes as proposals
 uv run --no-sync python tools/learn.py fit        # measure our own numbers; keep only models that beat a simple guess on held-out ticks
 uv run --no-sync python tools/learn.py rules --first-tick 1740 --last-tick 1860 --calm-from-tick 1613   # warning thresholds from a recorded loss (stored as proposals)
 

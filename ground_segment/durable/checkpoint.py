@@ -52,7 +52,15 @@ class Checkpointer:
                    int(os.environ.get("DURABLE_CHECKPOINT_EVERY_TICKS", "8")))
 
     def maybe_checkpoint(self, tick: int) -> bool:
+        """Periodic snapshot: at most one every ``every_ticks`` ticks."""
         if self.dir is None or tick - self.last_tick < self.every:
+            return False
+        return self.checkpoint(tick)
+
+    def checkpoint(self, tick: int) -> bool:
+        """Snapshot now. The engine calls this after every grant and every sent batch, so a restart
+        never restores a database that has forgotten a workflow or a send."""
+        if self.dir is None:
             return False
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / (SNAPSHOT_NAME + ".tmp")

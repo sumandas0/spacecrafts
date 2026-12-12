@@ -342,6 +342,9 @@ def cmd_bets(args: argparse.Namespace) -> int:
                                   dict(asdict(s), bet=asdict(s.bet)))
         store.expire_stale_proposals(rep["tick"])
         queue = [q for q in store.proposals() if q["status"] != "expired"]
+        from ground_segment.advisors import treasurer
+        recent = treasurer.burn(store, 100)
+        income_now = recent.income_usd_per_tick if recent else 0.0
     finally:
         store.close()
     out = {
@@ -352,6 +355,10 @@ def cmd_bets(args: argparse.Namespace) -> int:
         "failing_stations": failing, "open_markets": [dict(asdict(m), fill=m.fill) for m in markets],
         "quiet_orbits": orbits, "queue": queue,
     }
+    gap = max(0.0, args.target_usd_per_tick - income_now)
+    out["income_target"] = {
+        "target_usd_per_tick": args.target_usd_per_tick, "income_usd_per_tick": income_now, "gap_usd_per_tick": gap,
+        "units_per_tick_to_close_gap": {m.sector: frontier.units_for_revenue(m, gap) for m in markets}}
     if args.json:
         print(json.dumps(out))
         return 0
@@ -366,6 +373,14 @@ def cmd_bets(args: argparse.Namespace) -> int:
     for f in failing:
         left = f"~{f['ticks_left']:.0f} ticks left" if f["ticks_left"] is not None else "wear not measured"
         print(f"Failing: {f['label']} at {f['node_id']} is at {f['health'] * 100:.0f}% health ({left})")
+    print(f"Income target: ${args.target_usd_per_tick:,.0f}/tick. Last 100 ticks: ${income_now:,.0f}/tick. Gap: ${gap:,.0f}/tick.")
+    for m in markets:
+        need = frontier.units_for_revenue(m, gap)
+        if need is None:
+            print(f"  {m.sector:<22} cannot pay the gap at any volume")
+        elif gap > 0:
+            print(f"  {m.sector:<22} {need:8.3f} units/tick more would close it (price then ${m.price_after_adding(need):,.0f}, "
+                  f"market {m.fill * 100:.0f}% full today)")
     print("Markets, emptiest first:")
     for m in markets:
         print(f"  {m.sector:<22} ${m.price_usd:>10,.0f}  supply {m.world_supply:6.1f} of {m.demand_capacity:5.0f} "
@@ -439,6 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     ec.set_defaults(fn=cmd_economy)
 
     be = sub.add_parser("bets", help="Frontier scan plus a sized, ranked proposal queue (needs --db)")
+    be.add_argument("--target-usd-per-tick", type=float, default=15_000.0, help="Income per tick we are aiming for")
     be.add_argument("--p-proven", type=float, default=None,
                     help=f"Success chance of a route already flown (default: our measured launch record from tools/learn.py fit, else {P_SUCCESS_PROVEN})")
     be.add_argument("--p-unproven", type=float, default=P_SUCCESS_UNPROVEN, help="Assumed success chance of a first attempt")

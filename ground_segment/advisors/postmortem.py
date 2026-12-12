@@ -183,7 +183,8 @@ def find_losses(pulses: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         for a in _off_earth(p["data"]):
             last_seen[str(a.get("assembly_id"))] = {
                 "assembly_id": a.get("assembly_id"), "label": a.get("label"), "node_id": a.get("node_id"),
-                "last_tick": p["tick"], "last_health": a.get("health"), "last_bus_temp_k": a.get("bus_temp_k")}
+                "last_tick": p["tick"], "last_health": a.get("health"), "last_bus_temp_k": a.get("bus_temp_k"),
+                "in_transit": bool(a.get("in_transit"))}
     if not pulses:
         return []
     alive = {str(a.get("assembly_id")) for a in pulses[-1]["data"].get("assemblies") or []}
@@ -481,7 +482,9 @@ def evaluate_live_rules(
             "tick": tick,
         }
         firing.append(entry)
-        if entry["node_id"] and (quarantine or severity == "critical"):
+        # `block_node` lets a rule close one node to expansion without being critical (which convenes
+        # the board) and without the fleet-wide quarantine.
+        if entry["node_id"] and (quarantine or severity == "critical" or r.get("block_node")):
             blocked_nodes.add(entry["node_id"])
 
     # Also detect specific off-Earth nodes implicated in structural_parts failures or critical thermal/health

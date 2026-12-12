@@ -236,7 +236,8 @@ if [ -n "$STORAGE_ACCOUNT" ]; then
   SNAPSHOT_SAS=$(az storage container generate-sas --account-name "$STORAGE_ACCOUNT" --name groundseg --permissions rcw \
     --expiry "$SNAPSHOT_EXPIRY" --https-only --auth-mode key --output tsv --only-show-errors) \
     || fail "Could not create a SAS for container 'groundseg' in '${STORAGE_ACCOUNT}'."
-  SNAPSHOT_URL="https://${STORAGE_ACCOUNT}.blob.core.windows.net/groundseg/ground_segment.db?${SNAPSHOT_SAS}"
+  DB_SNAPSHOT_BLOB="${DB_SNAPSHOT_BLOB:-ground_segment.db}"
+  SNAPSHOT_URL="https://${STORAGE_ACCOUNT}.blob.core.windows.net/groundseg/${DB_SNAPSHOT_BLOB}?${SNAPSHOT_SAS}"
   if [ -n "$ADMIN_GROUP_ID" ]; then
     ensure_role_assignment "$ADMIN_GROUP_ID" "Group" "Storage Blob Data Contributor" "$STORAGE_ID"
   fi
@@ -291,6 +292,8 @@ if ! az containerapp show --resource-group "$RG" --name "$APP" --only-show-error
       LUNAR_CAPITAL_RESERVE_USD="${LUNAR_CAPITAL_RESERVE_USD:-0}" \
       BOOT_QUIET_TICKS="${BOOT_QUIET_TICKS:-0}" \
       MAX_DEPLOY_COLLISION_RISK_PCT="${MAX_DEPLOY_COLLISION_RISK_PCT:-60}" \
+      ENABLE_DURABLE_SWARM="${ENABLE_DURABLE_SWARM:-true}" \
+      ENABLE_SELF_IMPROVE="${ENABLE_SELF_IMPROVE:-true}" \
       DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
 else
@@ -324,6 +327,8 @@ else
       LUNAR_CAPITAL_RESERVE_USD="${LUNAR_CAPITAL_RESERVE_USD:-0}" \
       BOOT_QUIET_TICKS="${BOOT_QUIET_TICKS:-0}" \
       MAX_DEPLOY_COLLISION_RISK_PCT="${MAX_DEPLOY_COLLISION_RISK_PCT:-60}" \
+      ENABLE_DURABLE_SWARM="${ENABLE_DURABLE_SWARM:-true}" \
+      ENABLE_SELF_IMPROVE="${ENABLE_SELF_IMPROVE:-true}" \
       DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
 fi

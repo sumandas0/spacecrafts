@@ -4,9 +4,13 @@ import math
 def compute_apsides(telem):
     r = telem["r_m"]
     r_body = telem["body_radius_m"]
-    mu = telem.get("body_mu_m3_s2", 0.0)
+    # Live server may omit body_mu_m3_s2 (RUD flt-39153); local_g * r^2 (or body_g * R^2) is exact.
+    mu = telem.get("body_mu_m3_s2") or 0.0
     if mu <= 0.0:
-        mu = telem["local_g_ms2"] * r * r
+        if telem.get("local_g_ms2", 0.0) > 0.0:
+            mu = telem["local_g_ms2"] * r * r
+        else:
+            mu = telem["body_g_ms2"] * r_body * r_body
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     energy = 0.5 * (vr * vr + vt * vt) - mu / r

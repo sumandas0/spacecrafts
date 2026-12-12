@@ -97,3 +97,39 @@ This is how the design fits the Durable Intelligence server contract:
 
 > "Our agents don't spend money. They bid. One allocator funds the best risk-adjusted return each tick, and each
 > funded campaign runs as a durable, journaled workflow that survives restarts and can never double-launch."
+
+## Wired (opt-in, default off)
+
+`ground_segment/durable/runtime.py` connects the layer to the supervisor. With no flag set, nothing changes.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ENABLE_DURABLE_SWARM` | `false` | Turns the runtime on. `fast_loop.step_once` calls `durable.kick(tick, telem)` once per tick and does not wait for it. |
+| `DURABLE_ALLOW_SPEND` | `false` | Lets the capital allocator fund bids. Leave off until a guild posts bids instead of dispatching by itself. |
+| `DURABLE_CHECKPOINT_DIR` | unset | Snapshots the database there every `DURABLE_CHECKPOINT_EVERY_TICKS` and after every grant and send; `supervisor.py` restores from it on boot if the container has no database. |
+| `ENABLE_SELF_IMPROVE` | `false` | Every `DURABLE_IMPROVE_EVERY` (50) ticks, looks in the supervisor's own database for a loss no post-mortem has covered, learns warning thresholds from the calm period before it, replays them, scopes the survivors to the node where the loss happened, replays again, and appends them to `adopted_postmortem_rules`, which `_evaluate_postmortem_guardrails` already reads. Deterministic, no model call. |
+| `DURABLE_STANDINGS_EVERY` / `DURABLE_SWEEP_EVERY` | `100` / `250` ticks | How often the two read-only campaigns start. |
+
+With only `ENABLE_DURABLE_SWARM=true` the layer is live but cannot spend. It runs two journaled, read-only campaigns through the Durable Intelligence hosted MCP server: `standings_brief` and `frontier_sweep` (the explorer agents). Results are stored under the `durable_last_standings_brief`, `durable_last_frontier_sweep` and `durable_runtime` keys.
+
+Safety properties, each covered by a test in `tests/test_durable_runtime.py`:
+
+- Off by default; `DurableRuntime.from_env` returns `None`.
+- The step runs as a background task. `kick` returns at once, skips the tick if the previous step is still running, and logs any exception instead of raising it.
+- With spending off, a waiting bid is not funded and nothing is sent to the game.
+- Campaign ids come from the tick bucket, so a restart inside the same bucket starts nothing twice.
+
+To turn it on without a code change: `az containerapp update -n spacerace-ground-segment -g <rg> --set-env-vars ENABLE_DURABLE_SWARM=true` (a new revision, so the usual empty-database caveat applies unless the checkpoint share is mounted). `deploy_azure.sh` was not changed.
+
+Still to do before `DURABLE_ALLOW_SPEND=true` means anything: step 4 above (a guild posting bids), and timing the snapshot against the real database size, since it runs on the event loop.
+
+### What a learned rule does in the supervisor
+
+A published rule is `severity: warning` with `block_node: true`, scoped to one node. While it fires, `evaluate_live_rules` puts that node in `blocked_nodes`, so the explorator does not expand into it. It does not set the fleet-wide quarantine and, not being critical, it does not convene the board. (`block_node` is a new optional rule field; rules without it behave as before.)
+
+With `ENABLE_SELF_IMPROVE` on, two more things happen at the first pass after boot:
+
+- **A standing rule pauses expansion for 16 ticks after a lost flight** (any failed receipt containing `RUD`). Nothing else in the supervisor looks at a flight's outcome before buying the next vehicle. This uses the existing quarantine, so it has the known side effect of also pausing in-flight explorator workflows for those ticks, and it does not stop the spares shuttle, which runs outside the quarantine check.
+- **Rules learned earlier are loaded from `ground_segment/learned_rules.json`.** The container's database lives on the container's own disk (`/data`, no storage mounted), so every new revision starts empty and would otherwise forget everything learned. `tools/postmortem.py export` writes that file from the advisory database; committing it carries the lessons into the next image. The durable fix is still the Azure Files mount in step 1 above.
+
+At most 6 automatic rules are kept, one per signal, and each expires 1,500 ticks after it was learned or loaded. Rules a person put in `adopted_postmortem_rules`, and the standing rule, are never removed.

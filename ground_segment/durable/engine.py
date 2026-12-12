@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS durable_journal (
 """
 
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
+MAX_CRASHES = 5              # a campaign that raises this many ticks in a row is failed, not retried forever
+DEDUP_LOOKBACK_TICKS = 32    # the server's stream retention: how far back a deduplicated batch's receipt can be
+
+
+def ensure_column(conn: Any, table: str, column: str, decl: str) -> None:
+    """Add a column to a table created by an earlier version of this module."""
+    if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 WorkflowFn = Callable[["WorkflowContext", Dict[str, Any]], Awaitable[Any]]
 
@@ -102,7 +110,7 @@ class WorkflowContext:
                 """INSERT INTO durable_journal (workflow_id, step_name, status, result_json, tick)
                    VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(workflow_id, step_name) DO UPDATE SET
-                     status = excluded.status, result_json = excluded.result_json""",
+                     status = excluded.status, result_json = excluded.result_json, tick = excluded.tick""",
                 (self.workflow_id, step, status, json.dumps(result, default=str), self.tick),
             )
 
@@ -126,6 +134,11 @@ class WorkflowContext:
         rec = self._get(name)
         if rec and rec["status"] == "DONE":
             return rec["result"]
+        # Remember the newest receipt we had before the first send attempt. Only receipts after it can
+        # belong to this batch, so an earlier step's receipt can never be mistaken for this one.
+        first_attempt = self._get(name + ":mark") is None
+        if first_attempt:
+            self._put(name + ":mark", "DONE", {"after": self._newest_receipt()})
         self._put(name, "INTENT", {"actions": actions})  # written before the network call
         res = await self.engine.client.dispatch_actions(
             self.idempotency_key(name), actions, workflow_id=self.workflow_id, current_tick=self.tick
@@ -134,8 +147,30 @@ class WorkflowContext:
             # A local guard (treasury, plane-change) refused. Keep the INTENT so the next tick retries
             # with the same key once the guard clears; the server never saw this batch.
             raise Suspend(f"{name}: blocked by {res.get('blocked_by', 'dispatch')} ({res.get('reason', '')})")
+        if res.get("deduplicated") and first_attempt:
+            # The server already had this batch but our journal did not (restored from an older
+            # checkpoint). Its receipt may be older than the mark, so look back by tick instead.
+            self._put(name + ":mark", "DONE", {"after": None, "from_tick": self.tick - DEDUP_LOOKBACK_TICKS})
         self._put(name, "DONE", res)
+        self.engine.checkpoint_now(self.tick)   # a sent batch must survive a restart
         return res
+
+    def _newest_receipt(self) -> List[int]:
+        row = self._db.conn.execute(
+            "SELECT stream_epoch, seq FROM action_receipts ORDER BY stream_epoch DESC, seq DESC LIMIT 1").fetchone()
+        return [int(row["stream_epoch"]), int(row["seq"])] if row else [0, 0]
+
+    def _consumed_receipts(self) -> set:
+        """Receipts already matched by another wait in this workflow."""
+        rows = self._db.conn.execute(
+            "SELECT result_json FROM durable_journal WHERE workflow_id = ? AND status = 'DONE' AND result_json LIKE '%\"receipt_seq\"%'",
+            (self.workflow_id,)).fetchall()
+        out = set()
+        for r in rows:
+            d = json.loads(r["result_json"])
+            if isinstance(d, dict) and d.get("receipt_seq") is not None:
+                out.add((int(d.get("receipt_epoch", 0)), int(d["receipt_seq"])))
+        return out
 
     async def wait_receipt(
         self,
@@ -152,17 +187,28 @@ class WorkflowContext:
         sent = self._get(after_step)
         if not sent or sent["status"] != "DONE":
             raise Suspend(f"{name}: waiting for {after_step} to be sent")
-        sent_tick = sent["tick"]
-        rows = self._db.conn.execute(
-            "SELECT tick, ok, summary, created_id, command_id FROM action_receipts WHERE tick >= ? ORDER BY seq ASC",
-            (sent_tick,),
-        ).fetchall()
+        sent_tick = sent["tick"]   # the tick the batch was actually sent (the journal row's tick follows its last write)
+        mark = (self._get(after_step + ":mark") or {}).get("result") or {}
+        cols = "stream_epoch, seq, tick, ok, summary, created_id, command_id"
+        if mark.get("after") is not None:
+            epoch, seq = int(mark["after"][0]), int(mark["after"][1])
+            rows = self._db.conn.execute(
+                f"SELECT {cols} FROM action_receipts WHERE stream_epoch > ? OR (stream_epoch = ? AND seq > ?) "
+                "ORDER BY stream_epoch ASC, seq ASC", (epoch, epoch, seq)).fetchall()
+        else:   # journal written before marks existed, or a deduplicated batch: fall back to ticks
+            rows = self._db.conn.execute(
+                f"SELECT {cols} FROM action_receipts WHERE tick >= ? ORDER BY stream_epoch ASC, seq ASC",
+                (int(mark.get("from_tick", sent_tick)),)).fetchall()
         needle = summary_contains.lower()
+        consumed = self._consumed_receipts()
         for r in rows:
+            if (int(r["stream_epoch"]), int(r["seq"])) in consumed:
+                continue
             if needle and needle not in str(r["summary"]).lower():
                 continue
             receipt = {"tick": int(r["tick"]), "ok": bool(r["ok"]), "summary": r["summary"],
-                       "created_id": r["created_id"], "command_id": r["command_id"]}
+                       "created_id": r["created_id"], "command_id": r["command_id"],
+                       "receipt_epoch": int(r["stream_epoch"]), "receipt_seq": int(r["seq"])}
             if r["command_id"] and not r["created_id"] and receipt["ok"]:
                 # Store-and-forward: the command is queued for the next pass; keep waiting for execution.
                 continue
@@ -204,8 +250,20 @@ class DurableEngine:
         self.db = db
         self.client = client
         self._registry: Dict[str, WorkflowFn] = {}
+        self.checkpointer: Optional[Any] = None    # set to a checkpoint.Checkpointer to snapshot on every grant and send
+        self.max_crashes = MAX_CRASHES
         with self.db.conn:
             self.db.conn.executescript(JOURNAL_SCHEMA)
+            ensure_column(self.db.conn, "durable_workflows", "crash_count", "INTEGER NOT NULL DEFAULT 0")
+
+    def checkpoint_now(self, tick: int) -> None:
+        """Snapshot the database right away, if a checkpointer is attached. Never raises into a campaign."""
+        if self.checkpointer is None:
+            return
+        try:
+            self.checkpointer.checkpoint(tick)
+        except Exception as e:  # noqa: BLE001 - a failed snapshot must not fail the send it follows
+            log.error("checkpoint at tick %s failed: %s", tick, e)
 
     def register(self, kind: str, fn: WorkflowFn) -> None:
         self._registry[kind] = fn
@@ -245,14 +303,14 @@ class DurableEngine:
         return [dict(r) for r in rows]
 
     def _set(self, workflow_id: str, status: str, tick: int, *, result: Any = None, wait_reason: str = "",
-             last_error: Optional[str] = None) -> None:
+             last_error: Optional[str] = None, crash_count: int = 0) -> None:
         with self.db.conn:
             self.db.conn.execute(
                 """UPDATE durable_workflows SET status = ?, updated_tick = ?, wait_reason = ?,
-                   result_json = COALESCE(?, result_json), last_error = COALESCE(?, last_error)
+                   result_json = COALESCE(?, result_json), last_error = COALESCE(?, last_error), crash_count = ?
                    WHERE workflow_id = ?""",
                 (status, tick, wait_reason, json.dumps(result, default=str) if result is not None else None,
-                 last_error, workflow_id),
+                 last_error, int(crash_count), workflow_id),
             )
 
     async def tick(self, tick: int, telem: Dict[str, Any]) -> EngineTickReport:
@@ -278,8 +336,14 @@ class DurableEngine:
                 report.failed.append(wf_id)
             except Exception as e:  # a bug in one campaign must not stop the others
                 log.error("workflow %s crashed: %s\n%s", wf_id, e, traceback.format_exc())
-                self._set(wf_id, "SUSPENDED", tick, wait_reason="crashed; will retry", last_error=repr(e))
-                report.suspended[wf_id] = f"crashed: {e!r}"
+                crashes = int(wf.get("crash_count") or 0) + 1
+                if crashes >= self.max_crashes:
+                    self._set(wf_id, "FAILED", tick, last_error=f"crashed {crashes} ticks in a row: {e!r}")
+                    report.failed.append(wf_id)
+                else:
+                    self._set(wf_id, "SUSPENDED", tick, wait_reason="crashed; will retry", last_error=repr(e),
+                              crash_count=crashes)
+                    report.suspended[wf_id] = f"crashed: {e!r}"
             else:
                 self._set(wf_id, "COMPLETED", tick, result=result if result is not None else {})
                 report.completed.append(wf_id)

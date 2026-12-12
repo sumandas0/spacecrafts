@@ -28,7 +28,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from .engine import TERMINAL, DurableEngine
+from .engine import TERMINAL, DurableEngine, ensure_column
 
 ALLOCATOR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS swarm_bids (
@@ -46,7 +46,11 @@ CREATE TABLE IF NOT EXISTS swarm_bids (
     reason          TEXT NOT NULL DEFAULT '',
     posted_tick     INTEGER NOT NULL,
     decided_tick    INTEGER,
-    expires_tick    INTEGER NOT NULL
+    expires_tick    INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,   -- workflows started for this bid so far
+    workflow_id     TEXT,                         -- the latest one
+    retry_after_tick INTEGER,                     -- set when a workflow failed: no re-bid before this tick
+    deadline_ticks  INTEGER                       -- how long a granted workflow may run
 );
 CREATE TABLE IF NOT EXISTS swarm_leases (
     asset_id     TEXT PRIMARY KEY,
@@ -57,6 +61,9 @@ CREATE TABLE IF NOT EXISTS swarm_leases (
 """
 
 P_SAFETY, P_TREASURY, P_REVENUE, P_EXPLORE = 0, 1, 2, 3
+MAX_ATTEMPTS = 3             # failed workflows per bid before it stops and needs `reset`
+RETRY_BACKOFF_TICKS = 20     # wait after the first failure; doubles each time
+DEFAULT_DEADLINE_TICKS = 1500
 
 
 @dataclass
@@ -71,6 +78,7 @@ class Bid:
     risk: float = 0.1
     assets: List[str] = field(default_factory=list)
     ttl_ticks: int = 10
+    deadline_ticks: int = DEFAULT_DEADLINE_TICKS   # a granted workflow still running after this is failed
 
     @property
     def bid_id(self) -> str:
@@ -101,28 +109,41 @@ class CapitalAllocator:
         self.db = engine.db
         with self.db.conn:
             self.db.conn.executescript(ALLOCATOR_SCHEMA)
+            for col, decl in (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("workflow_id", "TEXT"),
+                              ("retry_after_tick", "INTEGER"), ("deadline_ticks", "INTEGER")):
+                ensure_column(self.db.conn, "swarm_bids", col, decl)
 
     # -- blackboard ---------------------------------------------------------
     def post(self, bid: Bid, tick: int) -> bool:
-        """Post a bid. Returns False if this agent already has the same intent open or running."""
+        """Post a bid. Returns False if this agent already has the same intent open or running, or if
+        its last workflow failed and it is still backing off (or has used all its attempts)."""
         with self.db.conn:
             cur = self.db.conn.execute(
                 """INSERT OR IGNORE INTO swarm_bids
                    (bid_id, agent, intent, workflow_kind, input_json, est_cost_usd, roi_per_tick, priority, risk,
-                    assets_json, posted_tick, expires_tick)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    assets_json, posted_tick, expires_tick, deadline_ticks)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (bid.bid_id, bid.agent, bid.intent, bid.workflow_kind, json.dumps(bid.input), bid.est_cost_usd,
                  bid.roi_per_tick, bid.priority, min(max(bid.risk, 0.0), 0.99), json.dumps(bid.assets), tick,
-                 tick + bid.ttl_ticks),
+                 tick + bid.ttl_ticks, bid.deadline_ticks),
             )
             if cur.rowcount == 0:
                 # Re-open a bid that was only deferred, so agents can keep asking every tick.
                 cur = self.db.conn.execute(
                     """UPDATE swarm_bids SET status = 'OPEN', est_cost_usd = ?, roi_per_tick = ?, risk = ?,
-                       input_json = ?, expires_tick = ? WHERE bid_id = ? AND status IN ('DEFERRED', 'EXPIRED')""",
+                       input_json = ?, expires_tick = ? WHERE bid_id = ? AND (status IN ('DEFERRED', 'EXPIRED')
+                       OR (status = 'FAILED' AND attempts < ? AND COALESCE(retry_after_tick, 0) <= ?))""",
                     (bid.est_cost_usd, bid.roi_per_tick, min(max(bid.risk, 0.0), 0.99), json.dumps(bid.input),
-                     tick + bid.ttl_ticks, bid.bid_id),
+                     tick + bid.ttl_ticks, bid.bid_id, MAX_ATTEMPTS, tick),
                 )
+        return cur.rowcount == 1
+
+    def reset(self, bid_id: str) -> bool:
+        """A person clears a bid that used all its attempts, so the agent may bid for it again."""
+        with self.db.conn:
+            cur = self.db.conn.execute(
+                "UPDATE swarm_bids SET status = 'EXPIRED', attempts = 0, retry_after_tick = NULL, reason = 'reset' "
+                "WHERE bid_id = ? AND status = 'FAILED'", (bid_id,))
         return cur.rowcount == 1
 
     def decisions(self, since_tick: int = 0) -> List[Dict[str, Any]]:
@@ -181,14 +202,26 @@ class CapitalAllocator:
                 deferred.append(b["bid_id"])
                 continue
 
-            wf_id = f"wf:{b['bid_id']}:{tick}"
+            # The id counts attempts, not ticks. If a restart restores an older database and the agent
+            # bids again, the workflow gets the same id, so every step re-sends the same idempotency key
+            # and the server deduplicates it.
+            attempt = int(b["attempts"] or 0) + 1
+            wf_id = f"wf:{b['bid_id']}:a{attempt}"
             started = self.engine.start(wf_id, b["workflow_kind"], json.loads(b["input_json"]), tick,
-                                        owner_agent=b["agent"])
+                                        owner_agent=b["agent"],
+                                        deadline_tick=tick + int(b["deadline_ticks"] or DEFAULT_DEADLINE_TICKS))
             if not started:
-                self._decide(b["bid_id"], "DEFERRED", "workflow id collision", tick)
-                deferred.append(b["bid_id"])
-                continue
+                existing = self.engine.get(wf_id)
+                if existing is None or existing["status"] in TERMINAL:
+                    with self.db.conn:   # that attempt is already spent; the next round uses a new id
+                        self.db.conn.execute("UPDATE swarm_bids SET attempts = ? WHERE bid_id = ?", (attempt, b["bid_id"]))
+                    self._decide(b["bid_id"], "DEFERRED", f"{wf_id} already finished; will use the next attempt", tick)
+                    deferred.append(b["bid_id"])
+                    continue
+                # Still running: adopt it instead of starting a second one.
             with self.db.conn:
+                self.db.conn.execute("UPDATE swarm_bids SET attempts = ?, workflow_id = ? WHERE bid_id = ?",
+                                     (attempt, wf_id, b["bid_id"]))
                 for a in assets:
                     self.db.conn.execute(
                         "INSERT OR REPLACE INTO swarm_leases (asset_id, holder_bid, workflow_id, leased_tick) "
@@ -199,6 +232,8 @@ class CapitalAllocator:
             safety_budget -= cost
             self._decide(b["bid_id"], "GRANTED", f"score={score(b):.2e} -> {wf_id}", tick)
             granted.append(b["bid_id"])
+        if granted:
+            self.engine.checkpoint_now(tick)   # a granted workflow and its leases must survive a restart
         return {"granted": granted, "deferred": deferred}
 
     def release_finished(self, tick: int) -> List[str]:
@@ -211,13 +246,26 @@ class CapitalAllocator:
                     self.db.conn.execute("DELETE FROM swarm_leases WHERE asset_id = ?", (r["asset_id"],))
                 released.append(r["asset_id"])
         with self.db.conn:
-            for b in self.db.conn.execute("SELECT bid_id, reason FROM swarm_bids WHERE status = 'GRANTED'").fetchall():
-                wf_id = str(b["reason"]).split("-> ")[-1]
+            for b in self.db.conn.execute(
+                    "SELECT bid_id, reason, workflow_id, attempts FROM swarm_bids WHERE status = 'GRANTED'").fetchall():
+                wf_id = b["workflow_id"] or str(b["reason"]).split("-> ")[-1]
                 wf = self.engine.get(wf_id)
-                if wf is not None and wf["status"] in TERMINAL:
+                if wf is None or wf["status"] not in TERMINAL:
+                    continue
+                if wf["status"] != "FAILED":   # completed or cancelled by a person: free to bid again at once
                     self.db.conn.execute(
                         "UPDATE swarm_bids SET status = 'EXPIRED', reason = ? WHERE bid_id = ?",
                         (f"{wf_id} {wf['status'].lower()}", b["bid_id"]))
+                    continue
+                # Failed: back off before the agent may pay for the same thing again, and stop after a few tries.
+                attempts = int(b["attempts"] or 1)
+                wait = RETRY_BACKOFF_TICKS * 2 ** (attempts - 1)
+                why = str(wf.get("last_error") or "")[:160]
+                reason = (f"{wf_id} failed ({why}); gave up after {attempts} attempts, needs reset"
+                          if attempts >= MAX_ATTEMPTS else f"{wf_id} failed ({why}); may re-bid from tick {tick + wait}")
+                self.db.conn.execute(
+                    "UPDATE swarm_bids SET status = 'FAILED', reason = ?, retry_after_tick = ?, decided_tick = ? "
+                    "WHERE bid_id = ?", (reason, tick + wait, tick, b["bid_id"]))
         return released
 
 

@@ -23,6 +23,7 @@ Zero-G Biopharma ($241.8k/t, 0%-saturated) production & direct lunar Earth-retur
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -168,6 +169,20 @@ class LunarBiopharmaGuild:
             if float(info["health"]) < 0.80:
                 return False
         return True
+
+    def _leo_return_azimuth_deg(self) -> float:
+        """Compute optimal launch azimuth into leo_return (51.6 deg inc) for the active home spaceport."""
+        plan = self.db.kv_get("day0_plan", {}) or {}
+        sp = plan.get("home_spaceport") or {}
+        if "lat_deg" not in sp:
+            return LEO_RETURN_AZ_DEG
+        lat = float(sp.get("lat_deg", 35.059))
+        min_az = float(sp.get("min_azimuth_deg", 35.0))
+        max_az = float(sp.get("max_azimuth_deg", 185.0))
+        cos_lat = max(0.05, math.cos(math.radians(lat)))
+        sin_az = min(1.0, max(-1.0, math.cos(math.radians(51.6)) / cos_lat))
+        az = math.degrees(math.asin(sin_az))
+        return round(min(max_az, max(min_az, az)), 2)
 
     def _staging_orbit_ok(self) -> bool:
         """Never start a ~$850k lunar stack through a Kessler-critical staging orbit.
@@ -347,7 +362,7 @@ class LunarBiopharmaGuild:
         spec = {
             "home_pad": home_pad,
             "staging_hub": STAGING_HUB,
-            "launch_az_deg": LEO_RETURN_AZ_DEG,
+            "launch_az_deg": self._leo_return_azimuth_deg(),
             "target_surface": LUNAR_SURFACE_SITE,
         }
         ctx = {"started_tick": tick, "l1_mk2_id": None, "tug_kit_id": None, "isru_kit_id": None, "tug_asm_id": None}
@@ -425,7 +440,7 @@ class LunarBiopharmaGuild:
                             "kind": "launch_transit",
                             "assembly_id": ctx["l1_mk2_id"],
                             "destination_node": STAGING_HUB,
-                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
                             "kits": [ctx["tug_kit_id"], ctx["isru_kit_id"]],
                             "cargo": {"lox": 6.0, "lh2": 1.0},
                             "weather_override": False,
@@ -595,7 +610,7 @@ class LunarBiopharmaGuild:
                             "kind": "launch_transit",
                             "assembly_id": ctx["l2_mk2_id"],
                             "destination_node": STAGING_HUB,
-                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
                             "cargo": {"lox": 30.0, "lh2": 7.0},
                             "weather_override": False,
                         },
@@ -879,7 +894,7 @@ class LunarBiopharmaGuild:
                             "kind": "launch_transit",
                             "assembly_id": ctx["mk2_id"],
                             "destination_node": STAGING_HUB,
-                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
                             "kits": [ctx["tug_kit_id"]],
                             "cargo": {"lox": 25.28, "lh2": 4.22},
                             "weather_override": False,
@@ -1056,7 +1071,7 @@ class LunarBiopharmaGuild:
                             "kind": "launch_transit",
                             "assembly_id": ctx["mk2_id"],
                             "destination_node": STAGING_HUB,
-                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
                             "kits": [ctx["tug_kit_id"], ctx["cap_kit_id"], ctx["fab_kit_id"]],
                             "cargo": {"lox": 8.57, "lh2": 1.43},
                             "weather_override": False,

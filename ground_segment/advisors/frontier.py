@@ -43,6 +43,20 @@ class OpenMarket:
         return units_per_tick * self.price_after_adding(units_per_tick)
 
 
+def units_for_revenue(market: OpenMarket, usd_per_tick: float) -> Optional[float]:
+    """Units per tick we would have to sell into this market to earn `usd_per_tick`, allowing for the
+    price falling as we add supply. None if the market cannot pay that much however much we sell."""
+    if usd_per_tick <= 0:
+        return 0.0
+    cap, supply = market.demand_capacity, market.world_supply
+    if cap <= 0:
+        return None
+    headroom = market.base_price_usd - 0.65 * usd_per_tick / cap       # from q * base / (1 + 0.65 (S + q) / cap) = usd
+    if headroom <= 0:
+        return None
+    return usd_per_tick * (1.0 + 0.65 * supply / cap) / headroom
+
+
 def open_markets(store: HistoryStore, last_n_ticks: int = 500) -> List[OpenMarket]:
     """Every sector, emptiest first."""
     rows = store.conn.execute(
