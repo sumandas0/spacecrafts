@@ -19,6 +19,7 @@ _BOUGHT_RE = re.compile(r"bought ([\d.]+)t (\w+) at (\S+) for \$([\d.]+)")
 _ARRIVED_RE = re.compile(r"(\S+) arrived at (\S+) from (\S+) \(([\d.]+)t cargo")
 
 PROPELLANTS = ("lox", "lh2", "lch4", "rp1", "xenon")
+FULL_TANK_LOAD_USD = 230_000.0  # ~970 t of methalox + hydrolox at observed Mojave prices is ~$202k
 
 
 def _pulses(packets: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -76,6 +77,8 @@ def wear_by_node(packets: List[Dict[str, Any]]) -> Dict[str, float]:
             if not isinstance(h, (int, float)) or not asm.get("assembly_id"):
                 continue
             aid = str(asm["assembly_id"])
+            if str(asm.get("node_id", "")).startswith("earth_"):
+                continue  # vehicles on the pad do not wear
             if aid in last and h <= last[aid]:
                 drops.setdefault(str(asm.get("node_id", "?")), []).append(last[aid] - float(h))
             last[aid] = float(h)
@@ -115,8 +118,12 @@ class LaunchCost:
 
     @property
     def launch_usd(self) -> float:
-        """Cost of the ride itself (vehicle + propellant), excluding what was carried."""
-        return self.vehicle_usd + self.propellant_usd
+        """Cost of the ride itself (vehicle + propellant), excluding what was carried.
+
+        Propellant is capped at one full Heavy Mk-II load: on a tanker flight most of the propellant
+        bought is cargo, and receipts do not say which tonnes went into which tank.
+        """
+        return self.vehicle_usd + min(self.propellant_usd, FULL_TANK_LOAD_USD)
 
     @property
     def usd_per_tonne_delivered(self) -> float:

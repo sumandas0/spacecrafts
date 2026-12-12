@@ -28,6 +28,11 @@ uv run --no-sync python tools/advise.py economy
 uv run --no-sync python tools/advise.py power-sats --pad earth_mojave --pad earth_plesetsk
 uv run --no-sync python tools/advise.py transfer leo_return geo_ring
 
+# 5d. History database: listen-only recorder beyond the 16-tick ring, then long-window answers
+uv run --no-sync python tools/history.py record          # leave running; writes history.db (never the supervisor DB)
+uv run --no-sync python tools/history.py report
+uv run --no-sync python tools/advise.py --db history.db power-sats
+
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 

@@ -15,7 +15,8 @@
     "mean_anomaly_0_deg": 65.0,
     "parent": "earth",
     "period_hours": 23.934
-   }
+   },
+   "orbital_debris_t": 5.1
   },
   {
    "id": "leo_return",
@@ -32,7 +33,8 @@
     "mean_anomaly_0_deg": 180.0,
     "parent": "earth",
     "period_hours": 1.544
-   }
+   },
+   "orbital_debris_t": 12.0
   },
   {
    "id": "leo_freeflyer",
@@ -49,7 +51,8 @@
     "mean_anomaly_0_deg": 95.0,
     "parent": "earth",
     "period_hours": 1.598
-   }
+   },
+   "orbital_debris_t": 9.7
   },
   {
    "id": "leo_equatorial",
@@ -66,7 +69,8 @@
     "mean_anomaly_0_deg": 35.0,
     "parent": "earth",
     "period_hours": 1.544
-   }
+   },
+   "orbital_debris_t": 18.8
   },
   {
    "id": "sso_polar",
@@ -83,7 +87,8 @@
     "mean_anomaly_0_deg": 110.0,
     "parent": "earth",
     "period_hours": 1.618
-   }
+   },
+   "orbital_debris_t": 110.5
   },
   {
    "id": "meo_ring",
@@ -100,7 +105,8 @@
     "mean_anomaly_0_deg": 210.0,
     "parent": "earth",
     "period_hours": 11.967
-   }
+   },
+   "orbital_debris_t": 1.6
   }
  ],
  "modules": [

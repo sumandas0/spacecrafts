@@ -86,12 +86,49 @@ def fetch_inputs(client: Optional[httpx.Client] = None) -> Dict[str, Any]:
 
 def load_inputs(args: argparse.Namespace) -> Dict[str, Any]:
     if args.inputs_file:
-        return json.loads(Path(args.inputs_file).read_text(encoding="utf-8"))
-    return fetch_inputs()
+        inputs = json.loads(Path(args.inputs_file).read_text(encoding="utf-8"))
+    else:
+        inputs = fetch_inputs()
+    if getattr(args, "db", None):
+        # Long recorded history replaces the 16-tick ring, so wear and cost are measured, not sampled once.
+        from ground_segment.history.store import HistoryStore
+        store = HistoryStore(args.db)
+        try:
+            _, last, n = store.tick_range()
+            if n >= 17:
+                inputs["packets"] = store.packets(max(0, last - args.history_ticks))
+                inputs["history_ticks_used"] = min(n, args.history_ticks)
+        finally:
+            store.close()
+    return inputs
+
+
+def _recent(packets: List[Dict[str, Any]], ticks: int = 16) -> List[Dict[str, Any]]:
+    last = max((int(p.get("tick", 0)) for p in packets), default=0)
+    return [p for p in packets if int(p.get("tick", 0)) >= last - ticks]
+
+
+def record_forecasts(args: argparse.Namespace, rep: Dict[str, Any], horizon: int = 200) -> int:
+    """Write down what this report assumes will still be true in `horizon` ticks, to be scored later."""
+    if not getattr(args, "db", None):
+        return 0
+    from ground_segment.history.store import HistoryStore
+    store = HistoryStore(args.db)
+    try:
+        tick, due, src = int(rep["tick"]), int(rep["tick"]) + horizon, "advise.power-sats"
+        rows = [("sector_price", "beamed_energy", float(rep["beamed_energy"]["clearing_price_usd"]))]
+        rows += [("node_wear", node, float(w)) for node, w in rep["observed_wear_per_tick"].items()]
+        if rep.get("income_usd_per_tick") is not None:
+            rows.append(("income_per_tick", "company", float(rep["income_usd_per_tick"])))
+        for metric, subject, predicted in rows:
+            store.add_forecast(tick, due, metric, subject, predicted, src)
+        return len(rows)
+    finally:
+        store.close()
 
 
 def _our_beam_mwh(packets: List[Dict[str, Any]], macro: Dict[str, Any]) -> float:
-    rates = economist.income_rates(packets)
+    rates = economist.income_rates(_recent(packets))
     price = float(macro["sectors"]["beamed_energy"].get("clearing_price_usd") or 0.0)
     return (rates.beamed_usd_per_tick / price) if rates and price > 0 else 0.0
 
@@ -102,6 +139,7 @@ def build_power_sat_report(inputs: Dict[str, Any], args: argparse.Namespace) -> 
     match_ticks = int((inputs.get("health") or {}).get("default_match_ticks") or 10_080)
     home = str(who["home_spaceport_id"])
     observed_launch = economist.last_launch_cost(packets)
+    recent_rates = economist.income_rates(_recent(packets))
     launch_usd = args.launch_usd or (observed_launch.launch_usd if observed_launch else 442_600.0)
     wear = economist.wear_by_node(packets)
     spot = (catalog.get("spot_prices_by_hub") or {}).get(home) or {}
@@ -123,6 +161,8 @@ def build_power_sat_report(inputs: Dict[str, Any], args: argparse.Namespace) -> 
         "tick": tick, "ticks_remaining": match_ticks - tick, "launch_usd": launch_usd,
         "launch_cost_source": "observed receipts" if (observed_launch and not args.launch_usd) else "default/override",
         "lift_capacity_t": args.lift_capacity_t, "observed_wear_per_tick": wear,
+        "history_ticks_used": inputs.get("history_ticks_used", 0),
+        "income_usd_per_tick": recent_rates.operating_usd_per_tick if recent_rates else None,
         "beamed_energy": macro["sectors"]["beamed_energy"], "our_beam_mwh_per_tick": _our_beam_mwh(packets, macro),
         "options": options,
     }
@@ -135,6 +175,8 @@ def render_power_sats(rep: Dict[str, Any]) -> str:
         f"Beamed energy: ${sec['clearing_price_usd']:.0f}/MWh, world supply {sec['tick_world_supply']:.1f} of "
         f"{sec['demand_capacity']:.0f} MWh/tick capacity; we sell ~{rep['our_beam_mwh_per_tick']:.1f} MWh/tick",
         f"Launch: ${rep['launch_usd']:,.0f} per flight ({rep['launch_cost_source']}), {rep['lift_capacity_t']:.0f} t to LEO",
+        "Wear measured over " + (f"{rep['history_ticks_used']} recorded ticks" if rep.get("history_ticks_used") else "the 16-tick ring only")
+        + ": " + ", ".join(f"{n} {w * 100:.2f}%/tick" for n, w in sorted(rep["observed_wear_per_tick"].items())),
         "",
         f"{'destination':15s} {'method':32s} {'sats':>4s} {'dv m/s':>7s} {'risk%':>6s} {'rev/tick':>9s} "
         f"{'upkeep':>8s} {'capex':>10s} {'payback':>8s} {'profit to end':>14s}",
@@ -149,7 +191,7 @@ def render_power_sats(rep: Dict[str, Any]) -> str:
             f"{payback:>8s} ${v.profit_to_match_end_usd:13,.0f}"
         )
     lines.append("")
-    lines.append("* no station of ours is there: upkeep is a cautious guess from wear measured elsewhere, scaled by collision risk")
+    lines.append("* no station of ours is there: upkeep is modelled from wear measured elsewhere, scaled by each orbit's debris")
     for o in rep["options"][:6]:
         if o.notes:
             lines.append(f"  - {o.destination} / {o.method}: {o.notes}")
@@ -166,6 +208,7 @@ def render_power_sats(rep: Dict[str, Any]) -> str:
 
 def cmd_power_sats(args: argparse.Namespace) -> int:
     rep = build_power_sat_report(load_inputs(args), args)
+    record_forecasts(args, rep)
     if args.json:
         out = dict(rep, options=[dict(asdict(o), value=dict(asdict(o.value), net_usd_per_tick=o.value.net_usd_per_tick,
                                                               payback_ticks=o.value.payback_ticks,
@@ -235,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--inputs-file", help="Saved inputs JSON (whoami, packets, catalog, macro, health) for offline runs")
     p.add_argument("--scan-ticks", type=int, default=24, help="Departure ticks to scan per transfer")
+    p.add_argument("--db", help="History database from tools/history.py record (uses long-window wear and logs forecasts)")
+    p.add_argument("--history-ticks", type=int, default=500, help="How far back to read from --db")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ps = sub.add_parser("power-sats", help="Rank destinations for the next power satellites")
