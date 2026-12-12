@@ -1,0 +1,34 @@
+# Autonomous Space Program ("Space Race") — Ground Segment & White-Box Digital Twin
+
+Managed with `uv` (Python 3.12) and aligned with Microsoft's `rjygraham/Systems-of-Intelligence` hackathon setup (`hack-rg`, 17 Azure resource providers, Entra RBAC + Managed Identity, local `linux/amd64` Docker builds for Azure Free Credits, `.devcontainer` with Docker-in-Docker + SSH, and `.vscode/mcp.json`).
+
+## Quick Commands
+
+```bash
+# 1. Install dependencies
+uv sync --extra dev
+
+# 2. Lint all 6 onboard VM controllers
+for f in flight_sw/*.py; do uv run python tools/lint_vm.py "$f"; done
+
+# 3. Run full 200-seed Monte Carlo flight + 7-hazard site verification ($0 local!)
+uv run python tools/run_mc_verification.py
+
+# 4. Run full pytest unit + E2E integration suite
+uv run pytest -v
+
+# 5. Run live local mock server + supervisor dashboard (for local dry runs)
+uv run python tools/mock_server.py
+# In another terminal:
+SPACERACE_API_URL=http://127.0.0.1:8787 SPACERACE_API_TOKEN=sr-local uv run python -m ground_segment.supervisor
+# Open http://127.0.0.1:8080/
+
+# 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
+/opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
+
+# 7. Verify Azure login, hack-rg, and provider registration before deploy
+./deploy_azure.sh --check-only
+
+# 8. Build linux/amd64 image locally, push to ACR via Entra login, and deploy single replica to ACA
+./deploy_azure.sh
+```

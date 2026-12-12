@@ -1,0 +1,48 @@
+# Version control, editors, and dev containers
+.git/
+.gitignore
+.gitattributes
+.devcontainer/
+.vscode/
+.claude/
+.codex/
+
+# Secrets, Azure credentials, and bootstrap outputs (never include in build context!)
+.env
+.env.*
+.envrc
+.azure/
+.Azure/
+.hackathon-credentials/
+hack-user*.json
+*.pem
+*.key
+*.pfx
+*.p12
+*.publishsettings
+*.PublishSettings
+local.settings.json
+
+# Python environments, caches, and local databases
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.db
+*.db-wal
+*.db-shm
+dist/
+build/
+*.egg-info/
+
+# Local docs, tests, and provisioning scripts not needed in container image
+tests/
+scripts/
+spacerace-docs/
+*.md
+deploy_azure.sh
+.DS_Store
+Thumbs.db
