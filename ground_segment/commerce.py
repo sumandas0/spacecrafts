@@ -118,7 +118,7 @@ class CommerceDesk:
         growth_cap = float(self.config.growth_debt_cap_usd)
         closing = tick >= MATCH_END_TICK - FINAL_REPAY_TICKS
         growth_mode = growth_cap > 0.0 and not closing and cashflow < self.config.growth_repay_cashflow_usd
-        carry_target = max(0.0, growth_cap - GROWTH_DEBT_MARGIN_USD)
+        carry_target = min(2_400_000.0, max(0.0, growth_cap - GROWTH_DEBT_MARGIN_USD))
         if growth_mode:
             draw_amt = round(carry_target - debt, 2)
             if draw_amt >= MIN_GROWTH_DRAW_USD and tick < MATCH_END_TICK - GROWTH_DRAW_STOP_TICKS:

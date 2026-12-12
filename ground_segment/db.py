@@ -41,6 +41,9 @@ class GroundDB:
             return (0, 0, 0)
         return (int(row["stream_epoch"]), int(row["last_seq"]), int(row["last_tick"]))
 
+    def has_cursor(self) -> bool:
+        return self.conn.execute("SELECT 1 FROM stream_cursor WHERE id = 1").fetchone() is not None
+
     def set_cursor(self, epoch: int, seq: int, tick: int) -> None:
         with self.conn:
             self.conn.execute(

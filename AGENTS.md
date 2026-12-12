@@ -96,3 +96,30 @@ uv run --no-sync pytest -v                                     # Full test suite
 uv run --no-sync python tools/launch_day.py step0 --seeds 30   # $0 local verification
 ./deploy_azure.sh                                              # Single-replica Azure cutover (requires AZURE_DEPLOY lock)
 ```
+
+---
+
+## 5. Agent Swarm + Durable Intelligence MCP
+
+Durable Intelligence reaches the swarm through the **`spacerace` MCP it hosts** (`https://space-race.durableintel.com/mcp`). Our own **`local-swarm` MCP** (`ground_segment/swarm_mcp.py`) serves the team database for $0. Both are registered in `.mcp.json.example`: run `cp .mcp.json.example .mcp.json` (`.mcp.json` stays gitignored) and export `SPACERACE_API_TOKEN`. The token is never committed.
+
+```text
+Claude Code roles (.claude/agents/*) --read--> spacerace MCP (Durable): docs, catalog, leaderboard, RFPs, orderbook
+          |                                     paid tools (qualification, company telemetry): ask first
+          +--read--> local-swarm MCP ($0): overview, economics, debris, flight traces, geoscan, plan_transfer
+Advisors (navigator / economist / scout / portfolio / treasurer / postmortem) --proposals--> proposal queue
+Supervisor (single writer: fast_loop + mechanics / explorator / commerce / debris / board) --REST--> game
+```
+
+| Role | Kind | Reads | Acts in the game? |
+|---|---|---|---|
+| `infra-flight-ops` | Claude Code role | flight spec/ICDs (Durable), failed flight traces, engineering, debris | Only paid HITL sign-off, ask first, `LIVE_API_ACTIONS` lock |
+| `revenue-durable-engine` | Claude Code role | catalog, leaderboard, P2P (Durable), economics, geoscan, `plan_transfer` | No; through the supervisor |
+| `rfp-and-dashboard` | Claude Code role | RFPs, orderbook, leaderboard (Durable), economics, sanitized DMs | No; `commerce.py` bids |
+| `swarm-analyst` | Claude Code role | all free Durable reads + `local-swarm` | **Never**; writes ranked recommendations to `agent_logs/` |
+| `mechanics` / `explorator` / `commerce` / `debris` / `board` | Runtime agents in the supervisor | stream DB | Yes, only via the single supervisor |
+| advisors (`ground_segment/advisors/*`) | Deterministic advisors | stream DB + free GETs | Never |
+
+**Tool policy (`.claude/settings.json`):** `submit_actions` is **denied**. Qualification stands ($2,000 / $750), `get_company_telemetry` (metered) and `poll_company_stream` **ask** first. All other Durable reads plus every `local-swarm` tool are allowed.
+
+**Start:** run `claude` in the repo root and approve the two project MCP servers. Then ask, for example, "Run `swarm-analyst` and `rfp-and-dashboard` in parallel: rank the next 5 bets and check which open RFPs we can fulfil."

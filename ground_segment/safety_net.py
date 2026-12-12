@@ -9,6 +9,7 @@ State lives in kv_cache, so an operator flips it on the running supervisor witho
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 from .client import SpaceRaceClient
@@ -29,7 +30,7 @@ HALT_MODES = (HALT_EXPANSION, HALT_ALL)
 LAUNCHER_BLUEPRINTS = frozenset({"bp_heavy_reusable_mk2", "bp_starter_lifter_mk1"})
 BREAKER_COOLDOWN_TICKS = 40  # one failed flight holds launches this long
 BREAKER_LATCH_FAILURES = 2  # this many since the last operator resume holds them until the next resume
-BOOT_QUIET_TICKS = 40  # a supervisor booted mid-match spawns nothing while the old replica may still run
+BOOT_QUIET_TICKS = int(os.environ.get("BOOT_QUIET_TICKS", "40"))  # env-tunable (0 = immediate action)
 
 
 class DispatchHalted(RuntimeError):

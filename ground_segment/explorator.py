@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from sim_twin.astrodynamics import kepler_state_km_kms, solve_lambert_3d, tsiolkovsky_propellant_t
@@ -27,7 +28,7 @@ GEO_TUG_DRY_PLUS_SAT_T = 5.5213 + 7.80  # bp_geo_lunar_tug_mk1 (5.52t) + bp_geo_
 GEO_TUG_ISP_S = 469.22
 GEO_TUG_MAX_PROP_T = 23.6  # Safe margin inside 24.0t hydrolox tank
 # Capital held back for the lunar ISRU bootstrap's next step (L1/L2/capsule all cost <= $900k)
-LUNAR_CAPITAL_RESERVE_USD = 900_000.0
+LUNAR_CAPITAL_RESERVE_USD = float(os.environ.get("LUNAR_CAPITAL_RESERVE_USD", "900000"))
 LEO_EXPANSION_BUFFER_USD = 150_000.0
 MAX_CONCURRENT_LEO_EXPANSIONS = 2
 

@@ -237,6 +237,16 @@ class DeterministicFastLoop:
                         telem, new_receipts, self.commerce.macro_rankings, spawn_hold=spawn_hold
                     ),
                 )
+            elif not self._tick_errors:
+                # Even while cash-spend expansion is quarantined, ALWAYS run $0-cash Lunar surface ISRU,
+                # zero-fuel Mass Driver shots, LLO zero_g_biopharma synthesis, and Earth export sells!
+                await self._guarded(
+                    "lunar_biopharma_ops",
+                    tick,
+                    lambda: self.explorator.lunar_biopharma.step(
+                        telem, new_receipts, self.commerce.macro_rankings, spawn_hold=True
+                    ),
+                )
 
         self._publish_module_errors()
 
