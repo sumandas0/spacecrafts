@@ -24,7 +24,12 @@ class TechnocratBoard:
         self._last_board_tick: int = -100
         self._last_eval_tick: int = -100
 
-    async def step(self, telem: Dict[str, Any], commerce_summary: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    async def step(
+        self,
+        telem: Dict[str, Any],
+        commerce_summary: Dict[str, Any],
+        postmortem_report: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         tick = int(telem["tick"])
 
         # 1. Archivist rolling 25-tick health-squared fitness evaluation
@@ -35,8 +40,9 @@ class TechnocratBoard:
         # 2. Check Exception-Only High-Stakes Triggers
         trigger: Optional[str] = None
         min_health, sick_assets = self._scan_fleet_health(telem)
+        pm_critical = bool(postmortem_report and int(postmortem_report.get("critical_count", 0)) > 0)
 
-        if sick_assets and (tick - self._last_board_tick >= 8):
+        if (sick_assets or pm_critical) and (tick - self._last_board_tick >= 8):
             trigger = "DESTRUCTION_RISK"
         elif commerce_summary.get("macro_pivot_alert") and (tick - self._last_board_tick >= 60):
             trigger = "MACRO_PIVOT"
@@ -47,7 +53,9 @@ class TechnocratBoard:
             return None
 
         self._last_board_tick = tick
-        return await self._convene_master(tick, trigger, telem, min_health, sick_assets, commerce_summary)
+        return await self._convene_master(
+            tick, trigger, telem, min_health, sick_assets, commerce_summary, postmortem_report=postmortem_report
+        )
 
     def _scan_fleet_health(self, telem: Dict[str, Any]) -> tuple[float, List[Dict[str, Any]]]:
         min_h = 1.0
@@ -133,12 +141,14 @@ class TechnocratBoard:
         min_health: float,
         sick_assets: List[Dict[str, Any]],
         commerce_summary: Dict[str, Any],
+        postmortem_report: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         timeout_s = 8.0 if trigger == "DESTRUCTION_RISK" else 10.0
         lessons = [
             dict(r) for r in self.db.conn.execute("SELECT scope, lesson, outcome FROM lessons_learned ORDER BY id DESC LIMIT 6").fetchall()
         ]
+        pm_firing = list((postmortem_report or {}).get("firing") or [])
         dossier = {
             "tick": tick,
             "trigger": trigger,
@@ -147,6 +157,11 @@ class TechnocratBoard:
             "fleet_count": len(telem.get("assemblies", [])),
             "min_health": round(min_health, 3),
             "sick_assets": sick_assets[:5],
+            "postmortem_alerts": [
+                {"id": f.get("id"), "title": f.get("title"), "value": f.get("value"), "severity": f.get("severity")}
+                for f in pm_firing[:6]
+            ],
+            "postmortem_quarantine": bool((postmortem_report or {}).get("quarantine_expansion")),
             "macro_rankings": self.db.kv_get("live_macro_rankings", []),
             "frontier_gates": self.db.kv_get("frontier_gates", {}),
             "lessons": lessons,
@@ -213,11 +228,13 @@ class TechnocratBoard:
     def _deterministic_health_first_decree(self, dossier: Dict[str, Any]) -> Dict[str, Any]:
         trigger = dossier["trigger"]
         min_h = float(dossier["min_health"])
-        if trigger == "DESTRUCTION_RISK" or min_h < 0.85:
+        if trigger == "DESTRUCTION_RISK" or min_h < 0.85 or bool(dossier.get("postmortem_quarantine")):
+            pm_alerts = dossier.get("postmortem_alerts") or []
+            pm_note = f"; postmortem={pm_alerts[0]['id']}" if pm_alerts else ""
             return {
                 "directive": "REPAIR_FIRST",
                 "quarantine_expansion": True,
-                "summary": f"Health-First Lock: min_health={min_h:.2f} < 0.85; P0 Mechanics repairs prioritized, expansion paused",
+                "summary": f"Health-First Lock: min_health={min_h:.2f}{pm_note}; P0 Mechanics repairs prioritized, expansion paused",
             }
         if trigger == "MACRO_PIVOT":
             return {

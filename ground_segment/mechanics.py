@@ -256,7 +256,9 @@ class EngineeringRepairSwarm:
     # Main Tick Entrypoint
     # ------------------------------------------------------------------
 
-    async def step_p0_reflex(self, telem: Dict[str, Any]) -> None:
+    async def step_p0_reflex(
+        self, telem: Dict[str, Any], postmortem_report: Optional[Dict[str, Any]] = None
+    ) -> None:
         """Run P0 survival reflexes (<50 ms): priority-triaged repair, wreck-scrap & thermal stabilization."""
         tick = int(telem["tick"])
         assemblies = telem.get("assemblies", [])
@@ -268,7 +270,7 @@ class EngineeringRepairSwarm:
 
         await self._triage_and_repair(telem)
         await self._reap_orphan_stages(telem)
-        await self._stabilize_stressed_assets(telem)
+        await self._stabilize_stressed_assets(telem, postmortem_report=postmortem_report)
         self._publish_status(telem)
 
     async def step_engineering_ops(self, telem: Dict[str, Any], new_receipts: List[Dict[str, Any]]) -> None:
@@ -466,10 +468,15 @@ class EngineeringRepairSwarm:
     # Worker 2: Thermal, Power & Rapid-Wear Stabilizer
     # ------------------------------------------------------------------
 
-    async def _stabilize_stressed_assets(self, telem: Dict[str, Any]) -> None:
+    async def _stabilize_stressed_assets(
+        self, telem: Dict[str, Any], postmortem_report: Optional[Dict[str, Any]] = None
+    ) -> None:
         tick = int(telem["tick"])
         policy_actions: List[Dict[str, Any]] = []
         changed_throttle_map = False
+        pm_firing = (postmortem_report or {}).get("firing") or []
+        pm_spares_alert = any(f.get("id") == "pm-spares-exhaustion" or f.get("kind") == "max_failed_actions_16t" for f in pm_firing)
+        pm_blocked_nodes = set((postmortem_report or {}).get("blocked_nodes") or [])
 
         for asm in telem.get("assemblies", []):
             if asm.get("in_transit"):
@@ -499,13 +506,27 @@ class EngineeringRepairSwarm:
             # Check if asset needs immediate protective down-throttling
             target_dc: Optional[float] = None
             reason: Optional[str] = None
-            if temp_k is not None and temp_k >= 342.0:
+            if temp_k is not None and temp_k >= 340.0:
                 target_dc = 0.25 if temp_k >= 355.0 else 0.65
                 reason = f"thermal_guard ({temp_k:.1f}K)"
             elif h < 0.50:
                 # Below 50% health, degraded radiators risk >395K thermal runaway even before temp spikes
                 target_dc = 0.0
                 reason = f"critical_health_thermal_guard (h={h:.2f})"
+            elif h < 0.55:
+                # Replay-verified post-mortem rule (15 ticks before first loss): shed duty early below 55% health
+                target_dc = 0.20
+                reason = f"postmortem_health_guard (h={h:.2f})"
+            elif pm_spares_alert and node_id in pm_blocked_nodes and (
+                (temp_k is not None and temp_k >= 318.0) or h < 0.80
+            ):
+                # Replay-verified spares-exhaustion guard (26 ticks before first loss): shed load at starved node
+                target_dc = 0.50 if (temp_k is not None and temp_k >= 330.0) or h < 0.70 else 0.70
+                reason = f"postmortem_spares_guard (h={h:.2f}, T={temp_k or 0:.1f}K)"
+            elif temp_k is not None and temp_k >= 318.0 and h < 0.85:
+                # Replay-verified early thermal warning (19 ticks before first loss) on degraded radiator
+                target_dc = 0.55 if temp_k >= 330.0 else 0.70
+                reason = f"postmortem_thermal_early_guard (h={h:.2f}, T={temp_k:.1f}K)"
             elif h < 0.78 and (no_spares or no_rob or dh_per_tick <= -0.025):
                 target_dc = 0.35 if h < 0.65 else 0.70
                 reason = f"wear_guard (h={h:.2f}, dh={dh_per_tick:+.3f}/t)"

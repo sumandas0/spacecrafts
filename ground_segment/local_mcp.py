@@ -44,6 +44,26 @@ class LocalSwarmQueryTools:
             "day0_plan": self.db.kv_get("day0_plan"),
             "debris": debris_status,
             "engineering": self.get_engineering_status(),
+            "postmortem_guardrails": self.get_postmortem_guardrails(),
+        }
+
+    def get_postmortem_guardrails(self) -> Dict[str, Any]:
+        """Return live replay-validated post-mortem guardrail evaluations ($0 DSN)."""
+        status = self.db.kv_get("postmortem_guardrails")
+        if isinstance(status, dict):
+            return status
+        return {
+            "active": False,
+            "tick": 0,
+            "rules_evaluated": 0,
+            "firing": [],
+            "firing_count": 0,
+            "critical_count": 0,
+            "warning_count": 0,
+            "quarantine_expansion": False,
+            "throttle_alert": False,
+            "concentrated_nodes": [],
+            "blocked_nodes": [],
         }
 
     def get_engineering_status(self) -> Dict[str, Any]:

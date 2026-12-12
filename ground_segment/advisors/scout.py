@@ -61,21 +61,29 @@ def effective_lift_t(lift_capacity_t: float, penalty_ms: float, upper_dry_t: flo
     return (lift_capacity_t + upper_dry_t) * math.exp(-penalty_ms / (upper_isp_s * G0_MS2)) - upper_dry_t
 
 
-def wear_estimate(
-    node_id: str, risk_pct: float, observed_wear: Dict[str, float], observed_risk: Dict[str, float]
-) -> float:
-    """Health lost per tick at a node. Measured where we have stations; otherwise a cautious guess:
-    never better than our gentlest measured orbit, and scaled up when the catalog collision risk is
-    at or above the highest risk we have measured."""
+DEBRIS_SMOOTHING_T = 10.0
+
+
+def wear_estimate(node_id: str, debris_t: Dict[str, float], observed_wear: Dict[str, float]) -> float:
+    """Health lost per tick at a node. Measured where we have stations; otherwise scaled by debris
+    from the measured node whose debris load is closest (a lunar-orbit reading says little about a
+    debris field, and the reverse):
+
+        wear(node) = wear(ref) * (10 + debris(node)) / (10 + debris(ref))
+
+    Checked on both sides of the tick-1624 breakup at leo_freeflyer: 1.23%/tick at 83.7 t predicts
+    0.26%/tick at the 9.7 t it had before, against 0.20-0.25% measured then. Still a model: the
+    first station in a new orbit replaces it with a measurement.
+    """
     if node_id in observed_wear:
         return observed_wear[node_id]
     nonzero = {n: w for n, w in observed_wear.items() if w > 0.0}
     if not nonzero:
         return 0.0025
-    worst_risk = max((observed_risk.get(n, 0.0) for n in nonzero), default=0.0)
-    if worst_risk > 0.0 and risk_pct >= worst_risk:
-        return max(nonzero.values()) * (risk_pct / worst_risk)
-    return min(nonzero.values())
+    here = debris_t.get(node_id, 0.0)
+    ref = min(nonzero, key=lambda n: (abs(debris_t.get(n, 0.0) - here), n))
+    scale = (DEBRIS_SMOOTHING_T + debris_t.get(node_id, 0.0)) / (DEBRIS_SMOOTHING_T + debris_t.get(ref, 0.0))
+    return nonzero[ref] * scale
 
 
 def power_sat_spec(modules_by_kind: Dict[str, Dict[str, Any]], manufacturing_mult: float) -> Dict[str, float]:
@@ -118,8 +126,8 @@ def rank_power_sat_options(
     sector = macro["sectors"]["beamed_energy"]
     spot = (catalog.get("spot_prices_by_hub") or {}).get(home_spaceport_id) or catalog.get("spot_prices_earth") or {}
     remaining = max(0, match_ticks - tick)
+    debris = {nid: float(n.get("orbital_debris_t", 0.0)) for nid, n in nodes.items()}
     orbital_wear = {n: w for n, w in observed_wear.items() if n in EARTH_ORBITAL_SHELLS}
-    observed_risk = {n: float(nodes[n].get("collision_risk_pct", 0.0)) for n in orbital_wear if n in nodes}
 
     def reach(shell_id: str) -> tuple[Optional[str], float, float]:
         """Best pad for a direct launch into a shell: (pad, plane penalty m/s, payload t that arrives)."""
@@ -134,7 +142,7 @@ def rank_power_sat_options(
         mwh = economist.beam_mwh_per_sat_tick(dest, sat["transmitter_kw"])
         revenue = economist.beam_revenue_gain_per_tick(n * mwh, sector, our_beam_mwh)
         risk = float(nodes[dest].get("collision_risk_pct", 0.0))
-        wear = wear_estimate(dest, risk, orbital_wear, observed_risk)
+        wear = wear_estimate(dest, debris, orbital_wear)
         upkeep = n * economist.upkeep_usd_per_station_tick(wear, parts_t_per_health_point, parts_usd_per_t, delivery_usd_per_t)
         return PowerSatOption(
             destination=dest, method=method, sats_per_flight=n, dv_ms=dv,

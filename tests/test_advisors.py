@@ -119,6 +119,8 @@ def test_income_wear_repairs_and_launch_cost_from_stream() -> None:
     assert launch.propellant_usd == pytest.approx(61_908.0 + 27_562.0) and launch.cargo_t == 30.0
     assert launch.usd_per_tonne_delivered == pytest.approx(launch.launch_usd / 30.0)
     assert economist.income_rates([]) is None and economist.last_launch_cost([]) is None
+    tanker = economist.LaunchCost(vehicle_usd=282_426.0, propellant_usd=640_000.0, cargo_usd=0.0, cargo_t=0.0)
+    assert tanker.launch_usd == 282_426.0 + economist.FULL_TANK_LOAD_USD      # cargo propellant is not launch cost
 
 
 def test_last_launch_cost_ignores_kit_builds_and_wear_handles_tick_gaps() -> None:
@@ -172,15 +174,17 @@ def test_direct_launch_reach_and_payload_loss() -> None:
     assert lift == pytest.approx(36.7, abs=0.3) and int(lift // 9.8) == 3
 
 
-def test_unknown_orbit_wear_is_never_optimistic() -> None:
-    observed = {"earth_mojave": 0.0, "leo_return": 0.0025, "leo_freeflyer": 0.0020}
-    risk = {"leo_return": 55.0, "leo_freeflyer": 36.0}
-    assert scout.wear_estimate("leo_return", 55.0, observed, risk) == 0.0025
-    assert scout.wear_estimate("geo_ring", 6.7, observed, risk) == 0.0020          # gentlest measured orbit, never 0.0
-    assert scout.wear_estimate("sso_polar", 100.0, observed, risk) == pytest.approx(0.0025 * 100.0 / 55.0)
-    # Tied at 100% risk must use worst measured wear, not min.
-    assert scout.wear_estimate("sso_polar", 100.0, {"leo_return": 0.008, "leo_freeflyer": 0.016},
-                               {"leo_return": 100.0, "leo_freeflyer": 100.0}) == pytest.approx(0.016)
+def test_unknown_orbit_wear_scales_with_debris() -> None:
+    observed = {"earth_mojave": 0.0, "leo_return": 0.0153, "leo_freeflyer": 0.0123}
+    debris = {"leo_return": 79.4, "leo_freeflyer": 83.7, "geo_ring": 3.9, "sso_polar": 160.0}
+    assert scout.wear_estimate("leo_return", debris, observed) == 0.0153            # measured wins
+    geo = scout.wear_estimate("geo_ring", debris, observed)
+    assert geo == pytest.approx(0.0153 * 13.9 / 89.4) and 0.0 < geo < 0.0123        # cleaner orbit, less wear, never zero
+    assert scout.wear_estimate("sso_polar", debris, observed) > 0.0153              # dirtier orbit, more wear
+    # The same rule, anchored after the breakup, reproduces what was measured before it (0.20-0.25%/tick at 9.7 t).
+    before = scout.wear_estimate("x", {"leo_freeflyer": 83.7, "x": 9.7}, {"leo_freeflyer": 0.0123})
+    assert before == pytest.approx(0.0026, abs=0.0004)
+    assert scout.wear_estimate("geo_ring", debris, {}) == 0.0025
 
 
 def test_rank_power_sat_options_end_to_end() -> None:
