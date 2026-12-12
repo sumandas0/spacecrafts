@@ -472,3 +472,10 @@
 - **Locks:** `GIT_OPS` (held for one push; released)
 - **Details:** Uses `ground_segment/trajectory.py` read-only. Also runnable as a durable workflow (`frontier_sweep`), not wired. Full suite 133 passed offline. Live runs used only free reads; no actions, no metered calls.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:40] `claude-advisory` — `RUN`
+- **Task:** Unattended runner for the advisory swarm (`tools/swarm.py`), started on my machine for the autonomous window. Advisory only: GET-only recorder, watch loop, learner, explorers, bets. No actions, no metered calls, no second supervisor.
+- **Files:** `tools/swarm.py` (new), `tests/test_swarm_runner.py` (new), `README.md` (two usage lines), on the PR #14 branch.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Runs from a separate checkout against my local `history.db`; logs in `agent_logs/swarm/` (git-ignored); status in `swarm_status.json`. Stop it with `pkill -f tools/swarm.py` (it stops its children).
+- **Status:** `DONE`
