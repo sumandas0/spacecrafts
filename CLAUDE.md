@@ -4,7 +4,17 @@ You are assisting a **solo founder** with **4 hours of build time (10:30 AM – 
 
 **Zero-BS Mandate:** Every minute goes strictly into code that **prints NEV**, **prevents wrecks**, or **proves a judging pillar** (`NEV`, `Scale`, `Swarm Design`, `Azure`, `Claude Fable 5.2`, `Durable Intelligence`). Do NOT waste time building Jupiter, Phobos, Ceres, 40 K PSRs, 5-seat LLM voting debates, OPEC `/v1/comms` jawboning, orderbook market-making, Cosmos DB, Postgres, or `sandboxes.azure.com`.
 
-Read `SWARM_ARCHITECTURE.md`, `PREFLIGHT_RUNBOOK.md`, `EVOLVING_SWARM_BLUEPRINT.md`, `TICK_BY_TICK_PLAYBOOK.md`, and `SOLAR_SYSTEM_MAP.md` (exact live `v18.4` 96-node IDs, Earth shells, and 4-stage conquest path).
+Read `AGENTS.md`, `AGENT_LOG.md`, `SWARM_ARCHITECTURE.md`, `PREFLIGHT_RUNBOOK.md`, `EVOLVING_SWARM_BLUEPRINT.md`, `TICK_BY_TICK_PLAYBOOK.md`, and `SOLAR_SYSTEM_MAP.md` (exact live `v18.4` 96-node IDs, Earth shells, and 4-stage conquest path).
+
+---
+
+## 0. Mandatory Multi-Agent Coordination & Logging (`AGENTS.md` / `AGENT_LOG.md`)
+
+Multiple agents may edit this repo concurrently. **Before touching any file or running live/deploy commands:**
+1. Read `AGENTS.md` and `AGENT_LOG.md`, and check `git status --short` for active claims or uncommitted edits from other agents.
+2. **Append** a `CLAIM` entry to `AGENT_LOG.md` listing your agent ID, exact files, and any exclusive locks (`AZURE_DEPLOY`, `LIVE_API_ACTIONS`, `SHARED_CORE`, `GIT_OPS`). Never edit files actively claimed by another agent.
+3. **Append** all activity (`EDIT`, `RUN`, `DEPLOY`, `LIVE_ACTION`, `BLOCKED`/`ERROR`, `DONE`) to `AGENT_LOG.md` (append-only; never rewrite others' entries). Put verbose command/debug logs in `agent_logs/<YYYYMMDD-HHMMSS>_<agent-id>_<topic>.log` and reference them in `AGENT_LOG.md`.
+4. Never run destructive git commands (`git reset --hard`, `git checkout --`, `git clean`, `git stash` over others' work).
 
 ---
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import ROOT_DIR
+from .debris import assess_node_debris_risk, parse_cold_impact, parse_debris_event
 
 
 class GroundDB:
@@ -61,11 +62,12 @@ class GroundDB:
         payload_str = json.dumps(data)
 
         with self.conn:
-            self.conn.execute(
+            pkt_cur = self.conn.execute(
                 """INSERT OR IGNORE INTO stream_packets (stream_epoch, seq, tick, kind, payload_json)
                    VALUES (?, ?, ?, ?, ?)""",
                 (epoch, seq, tick, kind, payload_str),
             )
+            is_new_packet = pkt_cur.rowcount > 0
 
             if kind == "telemetry_pulse":
                 self.conn.execute(
@@ -88,6 +90,9 @@ class GroundDB:
                     ),
                 )
             elif kind == "action_receipt":
+                cmd_id = data.get("command_id")
+                q_pass_tick = data.get("queued_for_pass_tick")
+                exec_tick = data.get("execute_tick")
                 self.conn.execute(
                     """INSERT OR IGNORE INTO action_receipts
                        (stream_epoch, seq, tick, ok, summary, created_id, command_id, execute_tick, payload_json)
@@ -99,11 +104,60 @@ class GroundDB:
                         1 if data.get("ok") else 0,
                         str(data.get("summary", "")),
                         data.get("created_id"),
-                        data.get("command_id"),
-                        data.get("execute_tick"),
+                        cmd_id,
+                        exec_tick,
                         payload_str,
                     ),
                 )
+                if cmd_id:
+                    if q_pass_tick is not None and exec_tick is not None and int(exec_tick) > tick:
+                        self.conn.execute(
+                            """INSERT INTO queued_commands
+                               (command_id, target_node, queued_tick, queued_for_pass_tick, execute_tick, status, summary, updated_tick)
+                               VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?)
+                               ON CONFLICT(command_id) DO UPDATE SET
+                                 queued_for_pass_tick = excluded.queued_for_pass_tick,
+                                 execute_tick = excluded.execute_tick,
+                                 summary = excluded.summary,
+                                 updated_tick = excluded.updated_tick""",
+                            (
+                                str(cmd_id),
+                                str(data.get("target_node", "")),
+                                tick,
+                                int(q_pass_tick),
+                                int(exec_tick),
+                                str(data.get("summary", "")),
+                                tick,
+                            ),
+                        )
+                    else:
+                        self.conn.execute(
+                            """UPDATE queued_commands
+                               SET status = 'EXECUTED', summary = ?, updated_tick = ?
+                               WHERE command_id = ?""",
+                            (str(data.get("summary", "")), tick, str(cmd_id)),
+                        )
+            elif kind == "command_queued":
+                cmd_id = data.get("command_id")
+                if cmd_id:
+                    self.conn.execute(
+                        """INSERT INTO queued_commands
+                           (command_id, target_node, queued_tick, queued_for_pass_tick, execute_tick, status, updated_tick)
+                           VALUES (?, ?, ?, ?, ?, 'QUEUED', ?)
+                           ON CONFLICT(command_id) DO UPDATE SET
+                             target_node = excluded.target_node,
+                             queued_for_pass_tick = excluded.queued_for_pass_tick,
+                             execute_tick = excluded.execute_tick,
+                             updated_tick = excluded.updated_tick""",
+                        (
+                            str(cmd_id),
+                            str(data.get("target_node", "")),
+                            int(data.get("queued_tick", tick)),
+                            int(data.get("queued_for_pass_tick", tick)),
+                            int(data.get("execute_tick", tick)),
+                            tick,
+                        ),
+                    )
             elif kind == "recon_geoscan":
                 for cell in data.get("cells", []):
                     self.conn.execute(
@@ -177,6 +231,9 @@ class GroundDB:
                     ),
                 )
             elif kind == "event":
+                sev = str(data.get("severity", "info"))
+                cat = str(data.get("category", "general"))
+                msg = str(data.get("message", ""))
                 self.conn.execute(
                     """INSERT OR IGNORE INTO company_events
                        (stream_epoch, seq, tick, severity, category, message)
@@ -185,11 +242,15 @@ class GroundDB:
                         epoch,
                         seq,
                         tick,
-                        str(data.get("severity", "info")),
-                        str(data.get("category", "general")),
-                        str(data.get("message", "")),
+                        sev,
+                        cat,
+                        msg,
                     ),
                 )
+                if is_new_packet:
+                    deb = parse_debris_event(cat, msg, tick)
+                    if deb is not None:
+                        self._record_debris_event_in_tx(deb)
             elif kind == "dm_received":
                 self.conn.execute(
                     """INSERT OR IGNORE INTO dm_inbox
@@ -377,3 +438,147 @@ class GroundDB:
     def packet_counts(self) -> Dict[str, int]:
         rows = self.conn.execute("SELECT kind, COUNT(*) AS cnt FROM stream_packets GROUP BY kind").fetchall()
         return {r["kind"]: int(r["cnt"]) for r in rows}
+
+    def active_queued_commands(self, current_tick: int, grace_ticks: int = 2) -> List[Dict[str, Any]]:
+        """Return store-and-forward commands still awaiting pass uplink or light-lag execution."""
+        rows = self.conn.execute(
+            """SELECT * FROM queued_commands
+               WHERE status = 'QUEUED' AND execute_tick + ? >= ?
+               ORDER BY execute_tick ASC""",
+            (grace_ticks, current_tick),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_inflight_command(self, target_node: str, current_tick: int, grace_ticks: int = 2) -> bool:
+        """Prevent duplicate resends while a remote command is queued for pass/light-time execution."""
+        row = self.conn.execute(
+            """SELECT 1 FROM queued_commands
+               WHERE target_node = ? AND status = 'QUEUED' AND execute_tick + ? >= ?
+               LIMIT 1""",
+            (target_node, grace_ticks, current_tick),
+        ).fetchone()
+        return row is not None
+
+    # ------------------------------------------------------------------
+    # Orbital Debris & Conjunction State ($0 Stream-Derived)
+    # ------------------------------------------------------------------
+
+    def _record_debris_event_in_tx(self, deb: Dict[str, Any]) -> None:
+        node_id = str(deb["node_id"])
+        kind = str(deb["event_kind"])
+        add_t = float(deb.get("debris_added_t", 0.0))
+        add_conj = 1 if kind == "conjunction_avoided" else 0
+        add_coll = 1 if kind in ("kessler_collision", "debris_impact") else 0
+        tick = int(deb.get("tick", 0))
+        summary = str(deb.get("summary", ""))
+        self.conn.execute(
+            """INSERT INTO node_debris_state
+               (node_id, estimated_debris_t, conjunction_count, collision_count,
+                last_event_tick, last_event_kind, last_event_summary, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(node_id) DO UPDATE SET
+                 estimated_debris_t = node_debris_state.estimated_debris_t + excluded.estimated_debris_t,
+                 conjunction_count  = node_debris_state.conjunction_count + excluded.conjunction_count,
+                 collision_count    = node_debris_state.collision_count + excluded.collision_count,
+                 last_event_tick    = MAX(node_debris_state.last_event_tick, excluded.last_event_tick),
+                 last_event_kind    = CASE
+                   WHEN excluded.last_event_tick >= node_debris_state.last_event_tick THEN excluded.last_event_kind
+                   ELSE node_debris_state.last_event_kind END,
+                 last_event_summary = CASE
+                   WHEN excluded.last_event_tick >= node_debris_state.last_event_tick THEN excluded.last_event_summary
+                   ELSE node_debris_state.last_event_summary END,
+                 updated_at         = CURRENT_TIMESTAMP""",
+            (node_id, add_t, add_conj, add_coll, tick, kind, summary),
+        )
+
+    def ingest_cold_impacts(self, impacts: List[Dict[str, Any]]) -> int:
+        """Ingest recent_impacts from a cold /v1/company/state snapshot without double-counting stream events."""
+        recorded = 0
+        seen_ids = set(self.kv_get("ingested_impact_ids", []))
+        new_ids: List[str] = []
+        with self.conn:
+            for imp in impacts or []:
+                imp_id = str(imp.get("id", ""))
+                if imp_id and imp_id in seen_ids:
+                    continue
+                deb = parse_cold_impact(imp)
+                if deb is not None:
+                    # Skip if an event packet for the same (tick, node_id) is already persisted
+                    dup = self.conn.execute(
+                        "SELECT 1 FROM company_events WHERE tick = ? AND message LIKE ? LIMIT 1",
+                        (deb["tick"], f"%{deb['node_id']}%"),
+                    ).fetchone()
+                    if dup is None:
+                        self._record_debris_event_in_tx(deb)
+                        recorded += 1
+                if imp_id:
+                    seen_ids.add(imp_id)
+                    new_ids.append(imp_id)
+        if new_ids:
+            self.kv_set("ingested_impact_ids", sorted(seen_ids)[-500:])
+        return recorded
+
+    def rebuild_debris_state_from_events(self, current_tick: int = 0) -> Dict[str, Dict[str, Any]]:
+        """Recompute node_debris_state deterministically from persisted company_events."""
+        rows = self.conn.execute(
+            "SELECT tick, category, message FROM company_events ORDER BY tick ASC, seq ASC"
+        ).fetchall()
+        with self.conn:
+            self.conn.execute("DELETE FROM node_debris_state")
+            for r in rows:
+                deb = parse_debris_event(r["category"], r["message"], int(r["tick"]))
+                if deb is not None:
+                    self._record_debris_event_in_tx(deb)
+        self.kv_set("debris_state_backfilled", True)
+        return self.get_node_debris_states(current_tick=current_tick)
+
+    def get_node_debris_states(self, current_tick: int = 0) -> Dict[str, Dict[str, Any]]:
+        """Return per-node orbital debris assessments keyed by node_id."""
+        rows = self.conn.execute(
+            "SELECT * FROM node_debris_state ORDER BY estimated_debris_t DESC, conjunction_count DESC"
+        ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            raw = dict(r)
+            out[raw["node_id"]] = assess_node_debris_risk(raw, current_tick=current_tick)
+        return out
+
+
+def parse_assembly_comms_health(asm: Dict[str, Any]) -> Dict[str, Any]:
+    """3-Tier comms-aware telemetry normalizer (high_gain_pass | low_rate_beacon | occluded_blackout).
+    Prevents Mechanics from mistaking blackout/beacon packets for a 0.0-health wreck!"""
+    tier = str(asm.get("link_tier", "high_gain_pass"))
+    base = {
+        "assembly_id": str(asm.get("assembly_id", "")),
+        "node_id": str(asm.get("node_id", "")),
+        "link_tier": tier,
+        "next_pass_tick": asm.get("next_pass_tick"),
+    }
+    if tier == "occluded_blackout" or asm.get("status") == "blackout":
+        return {
+            **base,
+            "comms_state": "BLACKOUT",
+            "health": None,
+            "needs_attention": False,  # Rely on zero-lag onboard step_site; never false-quarantine!
+            "has_fault": False,
+        }
+    if tier == "low_rate_beacon":
+        bucket = str(asm.get("health_bucket", "nominal")).lower()
+        est_health = {"nominal": 0.95, "degraded": 0.75, "critical": 0.40}.get(bucket, 0.90)
+        fault = bool(asm.get("fault_flag", False)) or not bool(asm.get("power_ok", True)) or not bool(asm.get("alive", True))
+        return {
+            **base,
+            "comms_state": "BEACON",
+            "health": est_health if bool(asm.get("alive", True)) else 0.0,
+            "needs_attention": fault or bucket != "nominal",
+            "has_fault": fault,
+        }
+    h = float(asm.get("health", 1.0))
+    fault = bool(asm.get("has_fault", False))
+    return {
+        **base,
+        "comms_state": "HIGH_GAIN",
+        "health": h,
+        "needs_attention": fault or h < 0.90,
+        "has_fault": fault,
+    }

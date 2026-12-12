@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from sim_twin.astrodynamics import evaluate_earth_azimuth, select_best_antipodal_spaceport
 from sim_twin.constants import EARTH_ORBITAL_SHELLS, MACRO_BASE_PRICES, macro_price
+from .debris import apply_debris_avoidance_to_shells
 
 
 class CatalogCompiler:
@@ -45,8 +46,12 @@ class CatalogCompiler:
             "base_clear_weather_prob": 0.80,
         }
 
-    def best_initial_shell_and_azimuth(self) -> Dict[str, Any]:
-        """Rank reachable Earth orbital shells for Flight #1 by plane-change cost & beaming/sunlit quality."""
+    def rank_orbital_shells(
+        self,
+        debris_by_node: Optional[Dict[str, Dict[str, Any]]] = None,
+        current_tick: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Rank reachable Earth orbital shells by plane-change cost, beaming/sunlit quality & debris avoidance."""
         sp = self.home_spaceport()
         lat = float(sp["lat_deg"])
         az_min = float(sp["min_azimuth_deg"])
@@ -68,8 +73,15 @@ class CatalogCompiler:
                 "beaming_coupling": sh.beaming_coupling,
                 "score": round(score, 2),
             })
-        candidates.sort(key=lambda c: c["score"], reverse=True)
-        return candidates[0]
+        return apply_debris_avoidance_to_shells(candidates, debris_by_node, current_tick=current_tick)
+
+    def best_initial_shell_and_azimuth(
+        self,
+        debris_by_node: Optional[Dict[str, Dict[str, Any]]] = None,
+        current_tick: int = 0,
+    ) -> Dict[str, Any]:
+        """Select highest-scoring reachable Earth orbital shell avoiding Kessler-polluted orbits."""
+        return self.rank_orbital_shells(debris_by_node=debris_by_node, current_tick=current_tick)[0]
 
     def best_antipodal_pad(self) -> Optional[Dict[str, Any]]:
         if len(self.spaceports) < 2:
@@ -226,8 +238,14 @@ class CatalogCompiler:
         ranked.sort(key=lambda x: x["price_ratio"], reverse=True)
         return ranked
 
-    def compile_day0_plan(self) -> Dict[str, Any]:
-        shell_plan = self.best_initial_shell_and_azimuth()
+    def compile_day0_plan(
+        self,
+        debris_by_node: Optional[Dict[str, Dict[str, Any]]] = None,
+        current_tick: int = 0,
+    ) -> Dict[str, Any]:
+        shell_plan = self.best_initial_shell_and_azimuth(
+            debris_by_node=debris_by_node, current_tick=current_tick
+        )
         payload_kit = self.design_flight1_payload_kit(13.5, shell_plan["shell_id"])
         antipodal = self.best_antipodal_pad()
         return {

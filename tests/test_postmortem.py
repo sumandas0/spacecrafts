@@ -167,3 +167,172 @@ def test_cli_run_gates_adoption_and_check_reports_firing_rules(store: HistorySto
     assert cli.main(["--db", db, "--json", "evidence", "--first-tick", "1000", "--last-tick", "1030"]) == 0
     assert json.loads(capsys.readouterr().out)["assemblies_lost"] == []
     assert store.latest_postmortem()["report"]["summary"] == "Repairs ran out of parts."
+
+
+
+def test_live_guardrails_handle_blackout_debt_and_concentration() -> None:
+    telem = {
+        "tick": 2100,
+        "cash_usd": 1_250_000.0,
+        "credit_debt": 450_000.0,
+        "assemblies": [
+            {"assembly_id": "asm-blackout", "node_id": "llo_depot", "health": None, "bus_temp_k": None},
+            *[
+                {"assembly_id": f"asm-ff-{i}", "node_id": "leo_freeflyer", "health": 0.96, "bus_temp_k": 292.0}
+                for i in range(6)
+            ],
+        ],
+    }
+    report = pm.evaluate_live_rules(telem, failed_summaries_16t=[])
+    firing_ids = {f["id"] for f in report["firing"]}
+    assert "pm-fleet-concentration" in firing_ids
+    assert "pm-debt-guard" in firing_ids
+    assert "pm-fortress-cash" not in firing_ids
+    assert report["concentrated_nodes"] == ["leo_freeflyer"]
+    assert report["quarantine_expansion"] is False
+
+
+@pytest.mark.asyncio
+async def test_supervisor_enforces_postmortem_guardrails_and_concentration_cap(tmp_path: Path) -> None:
+    from ground_segment.config import GroundConfig
+    from ground_segment.db import GroundDB
+    from ground_segment.explorator import ExploratorGuild
+    from ground_segment.fast_loop import DeterministicFastLoop
+    from ground_segment.local_mcp import LocalSwarmQueryTools
+
+    class _RecordingClient:
+        def __init__(self, db: GroundDB) -> None:
+            self.db = db
+            self.batches: List[Dict[str, Any]] = []
+
+        async def dispatch_actions(
+            self, idempotency_key: str, actions: List[Dict[str, Any]], **kwargs: Any
+        ) -> Dict[str, Any]:
+            self.batches.append({"key": idempotency_key, "actions": actions, **kwargs})
+            res = {"ok": True, "queued": len(actions), "deduplicated": False}
+            self.db.record_dispatch(idempotency_key, kwargs.get("workflow_id"), kwargs.get("current_tick", 0), actions, res)
+            return res
+
+        async def macro_market(self) -> Dict[str, Any]:
+            return {"sectors": {}}
+
+        async def rfps(self) -> Dict[str, Any]:
+            return {"rfps": []}
+
+        async def leaderboard(self) -> Dict[str, Any]:
+            return {"leaderboard": []}
+
+        async def listings(self) -> Dict[str, Any]:
+            return {"listings": []}
+
+        async def catalog(self) -> Dict[str, Any]:
+            return {"nodes": []}
+
+    db = GroundDB(str(tmp_path / "live_pm.db"))
+    cfg = GroundConfig(
+        api_url="http://127.0.0.1:8787",
+        api_token="sr-test",
+        db_path=str(tmp_path / "live_pm.db"),
+        dry_run=False,
+        fortress_reserve_usd=1_000_000.0,
+        anthropic_api_key="",
+    )
+    client = _RecordingClient(db)
+    fl = DeterministicFastLoop(cfg, db, client)  # type: ignore[arg-type]
+    try:
+        # Inject 4 failed structural_parts repair receipts in the last 16 ticks (PR #5's 26-tick early warning rule)
+        for i in range(4):
+            db.persist_packet(
+                1,
+                {
+                    "seq": 10 + i,
+                    "tick": 210 + i,
+                    "kind": "action_receipt",
+                    "data": {
+                        "ok": False,
+                        "tick": 210 + i,
+                        "summary": f"off-Earth robotic repair at 'leo_freeflyer' requires 0.6t structural_parts (have 0.05t)",
+                    },
+                },
+            )
+        # Degraded + warming station (h=0.79, T=325K) would NOT have been throttled by 342K alone,
+        # but MUST be throttled early once pm-spares-exhaustion trips!
+        db.persist_packet(
+            1,
+            {
+                "seq": 20,
+                "tick": 215,
+                "kind": "telemetry_pulse",
+                "data": {
+                    "tick": 215,
+                    "cash": 2_500_000.0,
+                    "credit_debt": 0.0,
+                    "home_spaceport_id": "earth_mojave",
+                    "home_weather": {"clearance": "clear"},
+                    "assemblies": [
+                        {
+                            "assembly_id": "asm-hot-1",
+                            "label": "ff_power_1",
+                            "node_id": "leo_freeflyer",
+                            "health": 0.79,
+                            "bus_temp_k": 325.0,
+                            "power_ratio": 1.0,
+                            "in_transit": False,
+                        },
+                        {
+                            "assembly_id": "asm-shipyard-1",
+                            "label": "ff_shipyard_1",
+                            "node_id": "leo_freeflyer",
+                            "health": 0.96,
+                            "bus_temp_k": 290.0,
+                            "power_ratio": 1.0,
+                            "in_transit": False,
+                        },
+                    ],
+                },
+            },
+        )
+        await fl.step_once()
+
+        pm_status = LocalSwarmQueryTools(db).get_postmortem_guardrails()
+        assert pm_status["active"] is True
+        assert pm_status["quarantine_expansion"] is True
+        assert pm_status["throttle_alert"] is True
+        assert "leo_freeflyer" in pm_status["blocked_nodes"]
+        assert any(f["id"] == "pm-spares-exhaustion" for f in pm_status["firing"])
+
+        # Verify mechanics early-throttled asm-hot-1 AND explorator was quarantined (no expansion workflows)
+        policy_acts = [
+            a for b in client.batches for a in b["actions"]
+            if a.get("kind") == "set_policy" and a.get("assembly_id") == "asm-hot-1"
+        ]
+        assert policy_acts and float(policy_acts[0]["duty_cycle"]) <= 0.70
+        assert not [w for w in db.list_workflows(active_only=True) if "expand" in w["kind"]]
+
+        # Verify ExploratorGuild Gate 5 blocks over-concentrating >65% of an established fleet (>=6) in one orbit
+        eg = ExploratorGuild(cfg, db, client)  # type: ignore[arg-type]
+        eg._clean_orbit_debris["leo_freeflyer"] = 2.0
+        db.kv_set("postmortem_guardrails", {"blocked_nodes": []})
+        telem_conc = {
+            "tick": 260,
+            "cash_usd": 3_000_000.0,
+            "credit_debt": 0.0,
+            "home_spaceport_id": "earth_mojave",
+            "assemblies": [
+                {"assembly_id": f"asm-{i}", "node_id": "leo_freeflyer", "health": 0.98, "in_transit": False}
+                for i in range(5)
+            ] + [
+                {"assembly_id": "asm-moon", "node_id": "llo_depot", "health": 0.98, "in_transit": False}
+            ],
+        }
+        ok_conc, rep_conc = eg.evaluate_frontier_gates(telem_conc, "leo_freeflyer", 800_000.0)
+        assert ok_conc is False
+        assert rep_conc["gate5_diversified"] is False
+        assert rep_conc["hub_fleet_share"] > 0.65
+        # Diversifying into a clean alternate orbit (geo_ring) MUST pass Gate 5!
+        eg._clean_orbit_debris["geo_ring"] = 2.5
+        ok_div, rep_div = eg.evaluate_frontier_gates(telem_conc, "geo_ring", 560_000.0)
+        assert ok_div is True
+        assert rep_div["gate5_diversified"] is True
+    finally:
+        db.close()

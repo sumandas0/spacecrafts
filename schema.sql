@@ -162,3 +162,97 @@ CREATE TABLE IF NOT EXISTS agent_decisions (
     details_json  TEXT    NOT NULL DEFAULT '{}',
     created_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Store-and-forward deep-space & off-pass command queue (light-lag & pass-window tracking)
+CREATE TABLE IF NOT EXISTS queued_commands (
+    command_id           TEXT    PRIMARY KEY,
+    target_node          TEXT    NOT NULL,
+    queued_tick          INTEGER NOT NULL,
+    queued_for_pass_tick INTEGER NOT NULL,
+    execute_tick         INTEGER NOT NULL,
+    status               TEXT    NOT NULL DEFAULT 'QUEUED', -- 'QUEUED' | 'EXECUTED' | 'CANCELLED'
+    summary              TEXT    NOT NULL DEFAULT '',
+    updated_tick         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_queued_commands_node_status ON queued_commands(target_node, status);
+
+-- Technocrat Decision Board & Evolving Regional Swarm Tables
+CREATE TABLE IF NOT EXISTS regions (
+    region_id          TEXT PRIMARY KEY,
+    body_id            TEXT NOT NULL,
+    profile            TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    budget_cap_usd     REAL NOT NULL,
+    spent_usd          REAL NOT NULL DEFAULT 0.0,
+    policy_version     INTEGER NOT NULL DEFAULT 1,
+    policy_json        TEXT NOT NULL,
+    prev_policy_json   TEXT,
+    fitness_score      REAL NOT NULL DEFAULT 0.0,
+    prev_fitness_score REAL NOT NULL DEFAULT 0.0,
+    last_evolved_tick  INTEGER NOT NULL DEFAULT 0,
+    eval_due_tick      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS asset_leases (
+    asset_id     TEXT PRIMARY KEY,
+    asset_kind   TEXT NOT NULL,
+    holder_guild TEXT NOT NULL,
+    mission_id   TEXT NOT NULL,
+    leased_tick  INTEGER NOT NULL,
+    expires_tick INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS board_proposals (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    tick                  INTEGER NOT NULL,
+    guild                 TEXT NOT NULL,
+    trigger_reason        TEXT NOT NULL,
+    priority              INTEGER NOT NULL,
+    estimated_cost_usd    REAL NOT NULL,
+    projected_min_health  REAL NOT NULL,
+    expected_roi_per_tick REAL NOT NULL,
+    payload_json          TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'OPEN'
+);
+
+CREATE TABLE IF NOT EXISTS board_decrees (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    tick           INTEGER NOT NULL,
+    trigger_reason TEXT NOT NULL,
+    decider        TEXT NOT NULL,
+    summary        TEXT NOT NULL,
+    decree_json    TEXT NOT NULL,
+    latency_ms     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evolution_runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    region_id     TEXT NOT NULL,
+    tick          INTEGER NOT NULL,
+    mutation_kind TEXT NOT NULL,
+    hypothesis    TEXT NOT NULL,
+    diff_json     TEXT NOT NULL,
+    old_fitness   REAL,
+    new_fitness   REAL,
+    verdict       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lessons_learned (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope   TEXT NOT NULL,
+    tick    INTEGER NOT NULL,
+    lesson  TEXT NOT NULL,
+    outcome TEXT NOT NULL
+);
+
+-- Per-node orbital debris & conjunction avoidance intelligence ($0 stream-derived)
+CREATE TABLE IF NOT EXISTS node_debris_state (
+    node_id             TEXT    PRIMARY KEY,
+    estimated_debris_t  REAL    NOT NULL DEFAULT 0.0,
+    conjunction_count   INTEGER NOT NULL DEFAULT 0,
+    collision_count     INTEGER NOT NULL DEFAULT 0,
+    last_event_tick     INTEGER NOT NULL DEFAULT 0,
+    last_event_kind     TEXT    NOT NULL DEFAULT '',
+    last_event_summary  TEXT    NOT NULL DEFAULT '',
+    updated_at          TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

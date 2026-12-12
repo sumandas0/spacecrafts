@@ -233,7 +233,8 @@ if ! az containerapp show --resource-group "$RG" --name "$APP" --only-show-error
       AZURE_RESOURCE_GROUP="${RG}" \
       AZURE_CLIENT_ID="${UAMI_CLIENT_ID}" \
       AZURE_STORAGE_ACCOUNT="${STORAGE_ACCOUNT}" \
-      ENABLE_SITE_OVERCLOCK="${ENABLE_SITE_OVERCLOCK:-false}" \
+      ENABLE_SITE_OVERCLOCK="${ENABLE_SITE_OVERCLOCK:-true}" \
+      FORTRESS_RESERVE_USD="${FORTRESS_RESERVE_USD:-1000000}" \
     --only-show-errors >/dev/null
 else
   echo "Updating existing Container App '${APP}' to image '${IMAGE}'..."
@@ -259,7 +260,8 @@ else
       AZURE_RESOURCE_GROUP="${RG}" \
       AZURE_CLIENT_ID="${UAMI_CLIENT_ID}" \
       AZURE_STORAGE_ACCOUNT="${STORAGE_ACCOUNT}" \
-      ENABLE_SITE_OVERCLOCK="${ENABLE_SITE_OVERCLOCK:-false}" \
+      ENABLE_SITE_OVERCLOCK="${ENABLE_SITE_OVERCLOCK:-true}" \
+      FORTRESS_RESERVE_USD="${FORTRESS_RESERVE_USD:-1000000}" \
     --only-show-errors >/dev/null
 fi
 

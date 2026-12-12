@@ -31,7 +31,118 @@ RULE_KINDS: Dict[str, Tuple[str, str]] = {
     "max_fleet_share_at_node": ("largest share of our off-Earth assemblies sitting at one node (0-1)", "above"),
     "max_failed_actions_16t": ("failed action receipts in the last 16 ticks whose text contains `pattern`", "above"),
     "min_cash_usd": ("cash on hand (USD)", "below"),
+    "max_debt_usd": ("outstanding venture credit debt (USD)", "above"),
 }
+
+# Replay-validated fleet guardrails derived from the recorded leo_freeflyer loss (PR #5)
+# plus anti-concentration and treasury protection enforced live by the supervisor.
+DEFAULT_LIVE_GUARDRAILS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "pm-spares-exhaustion",
+        "kind": "max_failed_actions_16t",
+        "threshold": 3.0,
+        "node_id": "",
+        "pattern": "structural_parts",
+        "title": "Repairs failing on missing structural_parts (>3 in 16t)",
+        "why": "Fired 26 ticks before first loss with 0% calm false alarms in recorded wipeout.",
+        "action": "Throttle degraded stations, pause expansion into affected node, and prioritize spares.",
+        "severity": "critical",
+        "quarantine_expansion": True,
+        "throttle_duty": True,
+    },
+    {
+        "id": "pm-health-early",
+        "kind": "min_health",
+        "threshold": 0.80,
+        "node_id": "",
+        "pattern": "",
+        "title": "Fleet minimum health dropped below 0.80",
+        "why": "Fired 23 ticks before first loss with 0% calm false alarms in recorded wipeout.",
+        "action": "Pause new expansion until P0 Mechanics restores all stations above 0.85.",
+        "severity": "warning",
+        "quarantine_expansion": True,
+        "throttle_duty": False,
+    },
+    {
+        "id": "pm-temp-early",
+        "kind": "max_bus_temp_k",
+        "threshold": 318.0,
+        "node_id": "",
+        "pattern": "",
+        "title": "Hottest off-Earth bus exceeded 318 K early warning",
+        "why": "Fired 19 ticks before first loss with 1% calm false alarms in recorded wipeout.",
+        "action": "Monitor thermal trend and shed duty early on any degraded station.",
+        "severity": "warning",
+        "quarantine_expansion": False,
+        "throttle_duty": False,
+    },
+    {
+        "id": "pm-health-critical",
+        "kind": "min_health",
+        "threshold": 0.55,
+        "node_id": "",
+        "pattern": "",
+        "title": "Critical station health below 0.55 (radiator derating risk)",
+        "why": "Fired 15 ticks before first loss with 0% calm false alarms in recorded wipeout.",
+        "action": "Immediately throttle duty cycle and quarantine expansion.",
+        "severity": "critical",
+        "quarantine_expansion": True,
+        "throttle_duty": True,
+    },
+    {
+        "id": "pm-temp-runaway",
+        "kind": "max_bus_temp_k",
+        "threshold": 340.0,
+        "node_id": "",
+        "pattern": "",
+        "title": "Bus temperature exceeded 340 K (thermal runaway imminent)",
+        "why": "Fired 9 ticks before first loss with 0% calm false alarms in recorded wipeout.",
+        "action": "Emergency duty shed on hot/degraded stations and quarantine expansion.",
+        "severity": "critical",
+        "quarantine_expansion": True,
+        "throttle_duty": True,
+    },
+    {
+        "id": "pm-fleet-concentration",
+        "kind": "max_fleet_share_at_node",
+        "threshold": 0.65,
+        "min_fleet_size": 6,
+        "node_id": "",
+        "pattern": "",
+        "title": "Over 65% of off-Earth fleet concentrated at one orbital node",
+        "why": "Single-node Kessler debris events can wipe out an over-concentrated constellation.",
+        "action": "Diversify new deployments into clean alternate shells (e.g. geo_ring, meo_ring, llo_depot).",
+        "severity": "warning",
+        "quarantine_expansion": False,
+        "throttle_duty": False,
+    },
+    {
+        "id": "pm-fortress-cash",
+        "kind": "min_cash_usd",
+        "threshold": 1_000_000.0,
+        "node_id": "",
+        "pattern": "",
+        "title": "Liquid cash below $1.0M Bucket-1 Fortress floor",
+        "why": "Prevents cash-bleed spirals from draining working capital and forcing emergency debt.",
+        "action": "Halt discretionary expansion spend until cash recovers above Fortress reserve.",
+        "severity": "critical",
+        "quarantine_expansion": True,
+        "throttle_duty": False,
+    },
+    {
+        "id": "pm-debt-guard",
+        "kind": "max_debt_usd",
+        "threshold": 100.0,
+        "node_id": "",
+        "pattern": "",
+        "title": "Carrying Venture Credit debt above $100",
+        "why": "Prevents compounding debt/interest drag while expansion cashflows are weak.",
+        "action": "Route surplus cash above Fortress floor into Venture Credit repayment.",
+        "severity": "warning",
+        "quarantine_expansion": False,
+        "throttle_duty": False,
+    },
+)
 
 
 def _mask(text: str) -> str:
@@ -79,12 +190,20 @@ def build_evidence(store: HistoryStore, first_tick: int, last_tick: int, samples
         d, by_node = p["data"], {}
         for a in _off_earth(p["data"]):
             by_node.setdefault(str(a.get("node_id")), []).append(a)
+        nodes_summary: Dict[str, Dict[str, Any]] = {}
+        for n, v in sorted(by_node.items()):
+            healths = [float(a["health"]) for a in v if a.get("health") is not None]
+            temps = [float(a["bus_temp_k"]) for a in v if a.get("bus_temp_k") is not None]
+            nodes_summary[n] = {
+                "assemblies": len(v),
+                "health_min": min(healths) if healths else None,
+                "health_median": statistics.median(healths) if healths else None,
+                "bus_temp_k_max": max(temps) if temps else None,
+            }
         timeline.append({
-            "tick": p["tick"], "cash_usd": round(float(d.get("cash", 0.0))), "debt_usd": round(float(d.get("credit_debt", 0.0))),
-            "nodes": {n: {"assemblies": len(v),
-                          "health_min": min(float(a.get("health", 1.0)) for a in v),
-                          "health_median": statistics.median(float(a.get("health", 1.0)) for a in v),
-                          "bus_temp_k_max": max(float(a.get("bus_temp_k", 0.0)) for a in v)} for n, v in sorted(by_node.items())},
+            "tick": p["tick"], "cash_usd": round(float(d.get("cash", d.get("cash_usd", 0.0)) or 0.0)),
+            "debt_usd": round(float(d.get("credit_debt", 0.0) or 0.0)),
+            "nodes": nodes_summary,
         })
     q = store.conn.execute
     args = (int(first_tick), int(last_tick))
@@ -198,23 +317,34 @@ def state_at(store: HistoryStore, pulse: Dict[str, Any]) -> Dict[str, Any]:
 def measure(rule: Dict[str, Any], state: Dict[str, Any]) -> Optional[float]:
     """The value a rule compares to its threshold, or None when there is nothing to measure."""
     kind, node = rule["kind"], rule.get("node_id") or ""
-    fleet = _off_earth(state["pulse"], node)
+    pulse = state["pulse"]
+    fleet = _off_earth(pulse, node)
     if kind == "min_cash_usd":
-        return float(state["pulse"].get("cash", 0.0))
+        raw_cash = pulse.get("cash")
+        if raw_cash is None:
+            raw_cash = pulse.get("cash_usd", 0.0)
+        return float(raw_cash or 0.0)
+    if kind == "max_debt_usd":
+        return float(pulse.get("credit_debt", 0.0) or 0.0)
     if kind == "max_failed_actions_16t":
         pattern = (rule.get("pattern") or "").lower()
         return float(sum(1 for s in state["failed"] if pattern in s.lower() and (not node or node in s)))
     if not fleet:
         return None
     if kind == "max_bus_temp_k":
-        return max(float(a.get("bus_temp_k", 0.0)) for a in fleet)
+        temps = [float(a["bus_temp_k"]) for a in fleet if a.get("bus_temp_k") is not None]
+        return max(temps) if temps else None
     if kind == "min_health":
-        return min(float(a.get("health", 1.0)) for a in fleet)
+        healths = [float(a["health"]) for a in fleet if a.get("health") is not None]
+        return min(healths) if healths else None
     if kind == "max_collision_risk_pct":
         values = [state["risk"][n] for n in {str(a.get("node_id")) for a in fleet} if n in state["risk"]]
         return max(values) if values else None
     if kind == "max_fleet_share_at_node":
-        everyone = _off_earth(state["pulse"])
+        everyone = _off_earth(pulse)
+        min_fleet = int(rule.get("min_fleet_size", 1) or 1)
+        if len(everyone) < min_fleet:
+            return None
         counts: Dict[str, int] = {}
         for a in fleet:
             counts[str(a.get("node_id"))] = counts.get(str(a.get("node_id")), 0) + 1
@@ -272,3 +402,106 @@ def check_rules(store: HistoryStore, rules: List[Dict[str, Any]]) -> List[Dict[s
         if hit:
             out.append(dict(r, value=value, tick=state["tick"]))
     return out
+
+
+def evaluate_live_rules(
+    telem: Dict[str, Any],
+    failed_summaries_16t: List[str],
+    node_risk: Optional[Dict[str, float]] = None,
+    rules: Optional[List[Dict[str, Any]]] = None,
+    *,
+    fortress_floor_usd: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Evaluate replay-tested post-mortem rules against live GroundDB telemetry ($0, deterministic).
+
+    Returns firing alerts plus actionable supervisor controls:
+      - quarantine_expansion: True if any critical/quarantine rule fires
+      - throttle_alert: True if spares exhaustion, <0.55 health, or >340K thermal rule fires
+      - concentrated_nodes: off-Earth nodes exceeding 65% of fleet (when fleet >= 6)
+      - blocked_nodes: off-Earth nodes explicitly implicated by critical/spares failures
+    """
+    tick = int(telem.get("tick", 0) or 0)
+    base_rules: List[Dict[str, Any]] = []
+    for r in (rules if rules is not None else list(DEFAULT_LIVE_GUARDRAILS)):
+        rc = dict(r)
+        if fortress_floor_usd is not None and rc.get("id") == "pm-fortress-cash":
+            rc["threshold"] = float(fortress_floor_usd)
+        base_rules.append(rc)
+
+    state = {
+        "tick": tick,
+        "pulse": telem,
+        "risk": dict(node_risk or {}),
+        "failed": list(failed_summaries_16t),
+    }
+
+    firing: List[Dict[str, Any]] = []
+    blocked_nodes: set[str] = set()
+    for r in base_rules:
+        if r.get("kind") not in RULE_KINDS:
+            continue
+        hit, value = fires(r, state)
+        if not hit:
+            continue
+        severity = str(r.get("severity") or ("critical" if r.get("kind") in ("max_failed_actions_16t", "max_bus_temp_k", "min_cash_usd") else "warning"))
+        quarantine = bool(r.get("quarantine_expansion", severity == "critical"))
+        throttle = bool(r.get("throttle_duty", r.get("kind") in ("max_failed_actions_16t", "max_bus_temp_k")))
+        entry = {
+            "id": r.get("id", r.get("kind")),
+            "kind": r["kind"],
+            "threshold": float(r["threshold"]),
+            "node_id": str(r.get("node_id") or ""),
+            "pattern": str(r.get("pattern") or ""),
+            "title": str(r.get("title") or r["kind"]),
+            "action": str(r.get("action") or ""),
+            "severity": severity,
+            "quarantine_expansion": quarantine,
+            "throttle_duty": throttle,
+            "value": round(float(value), 4) if value is not None else None,
+            "tick": tick,
+        }
+        firing.append(entry)
+        if entry["node_id"] and (quarantine or severity == "critical"):
+            blocked_nodes.add(entry["node_id"])
+
+    # Also detect specific off-Earth nodes implicated in structural_parts failures or critical thermal/health
+    off_earth = _off_earth(telem)
+    node_counts: Dict[str, int] = {}
+    for a in off_earth:
+        nid = str(a.get("node_id") or "")
+        if not nid:
+            continue
+        node_counts[nid] = node_counts.get(nid, 0) + 1
+        h = a.get("health")
+        t = a.get("bus_temp_k")
+        if (h is not None and float(h) < 0.55) or (t is not None and float(t) > 340.0):
+            blocked_nodes.add(nid)
+
+    for s in failed_summaries_16t:
+        low = s.lower()
+        if "structural_parts" in low or "repair" in low:
+            for nid in node_counts:
+                if nid in low:
+                    blocked_nodes.add(nid)
+
+    concentrated_nodes = (
+        sorted(nid for nid, cnt in node_counts.items() if (cnt / len(off_earth)) > 0.65)
+        if len(off_earth) >= 6
+        else []
+    )
+
+    critical_count = sum(1 for f in firing if f["severity"] == "critical")
+    warning_count = sum(1 for f in firing if f["severity"] != "critical")
+    return {
+        "active": True,
+        "tick": tick,
+        "rules_evaluated": len(base_rules),
+        "firing": firing,
+        "firing_count": len(firing),
+        "critical_count": critical_count,
+        "warning_count": warning_count,
+        "quarantine_expansion": any(f["quarantine_expansion"] for f in firing),
+        "throttle_alert": any(f["throttle_duty"] for f in firing),
+        "concentrated_nodes": concentrated_nodes,
+        "blocked_nodes": sorted(blocked_nodes),
+    }
