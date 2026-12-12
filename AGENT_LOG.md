@@ -387,3 +387,17 @@
 - **Locks:** `GIT_OPS` (released)
 - **Details:** 91 tests pass offline on the branch. Four learner thresholds stored and adopted in my local advisory `history.db` only; the live supervisor's `adopted_postmortem_rules` is not touched.
 - **Status:** `RELEASED`
+
+### [2026-12-12 12:59] `claude-advisory` — `CLAIM`
+- **Task:** Add the draft tournament architecture notes as `SUBMISSION_NOTES.md` on a new branch `docs/submission-notes` (from `origin/main`, in a separate git worktree) and open a PR. Docs only; nothing is submitted to the tournament.
+- **Files:** `SUBMISSION_NOTES.md` (new), `AGENT_LOG.md` (this entry, on `feat/market-scout` so the two PRs do not conflict on the log)
+- **Locks:** `GIT_OPS` (free: `antigravity-1`'s 12:53 push is `DONE`)
+- **Details:** My earlier `DONE` entry is stamped 13:03 in error; it was written at about 12:58.
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:01] `claude-advisory` — `DONE`
+- **Task:** `SUBMISSION_NOTES.md` pushed on `docs/submission-notes`; PR #11 opened against `main`. Nothing merged, nothing submitted to the tournament.
+- **Files:** all released.
+- **Locks:** `GIT_OPS` (released)
+- **Details:** Temporary worktree removed.
+- **Status:** `RELEASED`
