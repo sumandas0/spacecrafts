@@ -105,6 +105,12 @@ CREATE TABLE IF NOT EXISTS spend_checks (
     approved       INTEGER NOT NULL,
     decision_json  TEXT    NOT NULL
 );
+CREATE TABLE IF NOT EXISTS market_feeds (
+    tick       INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    body_json  TEXT    NOT NULL,
+    PRIMARY KEY (tick, kind)
+);
 CREATE INDEX IF NOT EXISTS idx_forecasts_open ON forecasts (due_tick) WHERE actual IS NULL;
 """
 
@@ -297,3 +303,16 @@ class HistoryStore:
     def spend_checks(self, limit: int = 20) -> List[Dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM spend_checks ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
         return [dict(r, decision=json.loads(r["decision_json"])) for r in rows]
+
+    # ---- market feeds (contracts, order book, offers, listings) -------
+    MARKET_FEEDS = ("rfps", "orderbook", "contracts", "listings")
+
+    def record_market_feed(self, kind: str, tick: int, body: Dict[str, Any]) -> None:
+        if kind not in self.MARKET_FEEDS:
+            raise ValueError(f"kind must be one of {self.MARKET_FEEDS}")
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO market_feeds VALUES (?, ?, ?)", (int(tick), kind, json.dumps(_scrub(body))))
+
+    def latest_market_feed(self, kind: str) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT tick, body_json FROM market_feeds WHERE kind = ? ORDER BY tick DESC LIMIT 1", (kind,)).fetchone()
+        return {"tick": int(row["tick"]), "body": json.loads(row["body_json"])} if row else None

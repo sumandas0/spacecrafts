@@ -292,6 +292,35 @@ def loss_cost_by_cause(writeoffs: List[Dict[str, Any]]) -> Dict[str, Any]:
             "usd_per_lost_assembly": (destroyed / lost) if lost else None, "by_cause_usd": by_cause}
 
 
+def launch_costs_per_t(store: HistoryStore, window_ticks: int = 5_000) -> Dict[str, Any]:
+    """What a tonne costs us today: latest Earth price per commodity from receipts, and the ride per tonne delivered."""
+    _, last, _ = store.tick_range()
+    first = last - int(window_ticks)
+    earth: Dict[str, float] = {}
+    for r in _receipts(store, first, last):
+        if (m := _BOUGHT.search(r["summary"])) and _num(m.group(1)) > 0:
+            earth[m.group(2)] = _num(m.group(4)) / _num(m.group(1))
+    hauls = [f for f in flights(store, first, last) if f["cargo_t"] > 0]
+    ride = (sum(f["vehicle_usd"] + f["propellant"] for f in hauls) / sum(f["cargo_t"] for f in hauls)) if hauls else 0.0
+    return {"earth_usd_per_t": earth, "ride_usd_per_t": ride}
+
+
+def market_alerts(store: HistoryStore, company_id: str = "") -> List[Dict[str, Any]]:
+    """Market scout alerts from the latest recorded feeds, priced with our own launch costs. Empty if never recorded."""
+    from . import market_scout
+    feeds = {k: store.latest_market_feed(k) for k in ("rfps", "orderbook", "contracts")}
+    if not company_id or not any(feeds.values()):
+        return []
+    _, last, n = store.tick_range()
+    pulses = store.packets(last, kinds=["telemetry_pulse"]) if n else []
+    nodes = {str(a.get("node_id")) for a in postmortem._off_earth(pulses[-1]["data"])} if pulses else set()
+    costs = launch_costs_per_t(store)
+    tick = max(f["tick"] for f in feeds.values() if f)
+    body = {k: (f["body"] if f else None) for k, f in feeds.items()}
+    return market_scout.alerts(tick, company_id, body["rfps"], body["orderbook"], body["contracts"],
+                               costs["earth_usd_per_t"], costs["ride_usd_per_t"], nodes)
+
+
 # ---- standing risks, costed per tick -----------------------------------------
 
 def risk_register(store: HistoryStore, window_ticks: int = 500, value_per_assembly_usd: Optional[float] = None,

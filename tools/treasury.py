@@ -112,7 +112,7 @@ def _print_alerts(alerts: List[Dict[str, Any]], rules: List[Dict[str, Any]]) -> 
 
 
 def check_once(store: HistoryStore, args: argparse.Namespace) -> int:
-    alerts = treasurer.alerts(store, company_id=args.company_id)
+    alerts = treasurer.alerts(store, company_id=args.company_id) + treasurer.market_alerts(store, args.company_id)
     rules = postmortem.check_rules(store, store.rules("adopted"))
     if args.json:
         print(json.dumps({"tick": store.tick_range()[1], "alerts": alerts, "rules": rules}))
@@ -121,7 +121,7 @@ def check_once(store: HistoryStore, args: argparse.Namespace) -> int:
         _print_alerts(alerts, rules)
     if rules or any(a["severity"] == "critical" for a in alerts):
         return 2
-    return 1 if alerts else 0
+    return 1 if any(a["severity"] == "warning" for a in alerts) else 0
 
 
 def cmd_watch(args: argparse.Namespace, store: HistoryStore) -> int:

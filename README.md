@@ -45,6 +45,10 @@ uv run --no-sync python tools/treasury.py report
 uv run --no-sync python tools/treasury.py watch --interval 30   # money warnings + adopted rules; exit 0 ok / 1 warning / 2 critical
 uv run --no-sync python tools/treasury.py approve --usd 560000 --destination geo_ring --gain-per-tick 1100   # ask before buying; exit 0 yes / 1 no
 
+# 5g. Market scout: contracts we hold, offers to us, parts cheaper in orbit than launched, prices we are undercut on
+uv run --no-sync python tools/market.py scan      # four free GETs, stored; the recorder samples the same feeds
+uv run --no-sync python tools/market.py report    # from the recording only
+
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 
