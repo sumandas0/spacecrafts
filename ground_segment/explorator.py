@@ -11,6 +11,7 @@ from sim_twin.astrodynamics import kepler_state_km_kms, solve_lambert_3d, tsiolk
 from .client import SpaceRaceClient
 from .config import GroundConfig
 from .db import GroundDB, parse_assembly_comms_health
+from .lunar_biopharma import LunarBiopharmaGuild
 
 log = logging.getLogger("spacerace.explorator")
 
@@ -82,6 +83,7 @@ class ExploratorGuild:
         self._orbital_elements: Dict[str, Dict[str, Any]] = {
             k: dict(v) for k, v in DEFAULT_EARTH_ORBITAL_ELEMENTS.items()
         }
+        self.lunar_biopharma = LunarBiopharmaGuild(config, db, client)
 
     # ------------------------------------------------------------------
     # Quartermaster Exclusive Asset Leases (Zero Double-Booking)
@@ -291,6 +293,19 @@ class ExploratorGuild:
         # Ensure baseline region rows exist for dashboard & evolution tracking
         self._ensure_region_row("region:leo_freeflyer", "earth_leo", "orbital_foundry", 2_500_000.0, tick)
         self._ensure_region_row("region:geo_ring", "earth_geo", "geo_power_ring", 2_500_000.0, tick)
+        self._ensure_region_row("region:llo_depot", "moon", "airless_mass_driver", 3_500_000.0, tick)
+
+        # 0. Priority #0: Lunar Zero-G Biopharma Monopoly Engine (0%-saturated $241.8k/t!)
+        #    When llo_shipyard_1 is live and shackleton_rim ISRU is not yet deployed, reserve capital
+        #    for the 2-launch Lunar ISRU bootstrap so lower-ROI expansions don't starve it!
+        lunar_status = await self.lunar_biopharma.step(telem, new_receipts, macro_rankings)
+        lunar_needs_capital = bool(
+            lunar_status.get("llo_shipyard_live")
+            and (
+                not lunar_status.get("lunar_isru_live")
+                or bool(lunar_status.get("active_workflows"))
+            )
+        )
 
         # 1. Advance active workflows (biopharma, geo_ring 2.4x beamer, and LEO expansion can overlap once pad is free!)
         active_wfs = self.db.list_workflows(active_only=True)
@@ -324,6 +339,10 @@ class ExploratorGuild:
             392.0,
         )
         biopharma_profitable = biopharma_price >= BIOPHARMA_MIN_PRICE_USD_PER_T
+
+        # If Lunar ISRU bootstrap is actively waiting for capital/pad, do NOT let lower-ROI expansions starve it!
+        if lunar_needs_capital:
+            return
 
         # 2. Priority #1: Zero-G Biopharma Profit Loop ONLY once off-Earth water_ice + refined_rare exist!
         #    LIVE v18.4 RULE (verified t=323): Earth spot_trade DOES NOT SELL water_ice or refined_rare!
