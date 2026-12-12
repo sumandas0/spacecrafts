@@ -40,6 +40,10 @@ uv run --no-sync python tools/postmortem.py run --first-tick 1740 --last-tick 18
 uv run --no-sync python tools/postmortem.py rules --adopt 1     # a person decides; rules that failed their replay need --force
 uv run --no-sync python tools/postmortem.py check               # exit 1 if an adopted rule fires on the latest recorded tick
 
+# 5f. Treasurer: where the money went, what each risk costs per tick, and warnings (set SPACERACE_COMPANY_ID)
+uv run --no-sync python tools/treasury.py report
+uv run --no-sync python tools/treasury.py watch --interval 30   # money warnings + adopted rules; exit 0 ok / 1 warning / 2 critical
+
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 
