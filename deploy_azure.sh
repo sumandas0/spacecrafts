@@ -293,7 +293,10 @@ if ! az containerapp show --resource-group "$RG" --name "$APP" --only-show-error
       BOOT_QUIET_TICKS="${BOOT_QUIET_TICKS:-0}" \
       MAX_DEPLOY_COLLISION_RISK_PCT="${MAX_DEPLOY_COLLISION_RISK_PCT:-60}" \
       ENABLE_DURABLE_SWARM="${ENABLE_DURABLE_SWARM:-true}" \
+      DURABLE_ALLOW_SPEND="${DURABLE_ALLOW_SPEND:-true}" \
       ENABLE_SELF_IMPROVE="${ENABLE_SELF_IMPROVE:-true}" \
+      LUNAR_ALLOW_KESSLER_TRANSIT="${LUNAR_ALLOW_KESSLER_TRANSIT:-true}" \
+      AUTO_SEED_COMPANY="${AUTO_SEED_COMPANY:-true}" \
       DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
 else
@@ -328,7 +331,10 @@ else
       BOOT_QUIET_TICKS="${BOOT_QUIET_TICKS:-0}" \
       MAX_DEPLOY_COLLISION_RISK_PCT="${MAX_DEPLOY_COLLISION_RISK_PCT:-60}" \
       ENABLE_DURABLE_SWARM="${ENABLE_DURABLE_SWARM:-true}" \
+      DURABLE_ALLOW_SPEND="${DURABLE_ALLOW_SPEND:-true}" \
       ENABLE_SELF_IMPROVE="${ENABLE_SELF_IMPROVE:-true}" \
+      LUNAR_ALLOW_KESSLER_TRANSIT="${LUNAR_ALLOW_KESSLER_TRANSIT:-true}" \
+      AUTO_SEED_COMPANY="${AUTO_SEED_COMPANY:-true}" \
       DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
 fi

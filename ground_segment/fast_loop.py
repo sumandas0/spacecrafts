@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -89,6 +90,63 @@ class DeterministicFastLoop:
                     f"Blocked by Kelly cap ({self.config.kelly_cap_frac:.0%}): ${cost_usd:,.0f} > ${max_bet:,.0f}",
                 )
         return True, "ok"
+
+    async def _ensure_seeded_sw_and_blueprints(self, tick: int) -> None:
+        """Idempotently upload verified flight SW + core blueprints on brand-new mid-match companies ($0)."""
+        key = "boot:auto-seed-sw-bps:v1"
+        if self.db.has_dispatched(key):
+            self.db.kv_set("auto_seeded_sw_bps", True)
+            return
+        root = Path(__file__).resolve().parent.parent / "flight_sw"
+        actions: List[Dict[str, Any]] = [
+            {"kind": "upload_flight_software", "name": "ascent_universal_v1", "phase": "ascent", "source": (root / "ascent_universal.py").read_text()},
+            {"kind": "upload_flight_software", "name": "booster_asds_v1", "phase": "booster_landing", "source": (root / "booster_asds.py").read_text()},
+            {"kind": "upload_flight_software", "name": "powered_descent_univ_v2", "phase": "powered_descent", "source": (root / "powered_descent_univ.py").read_text()},
+            {"kind": "upload_flight_software", "name": "reentry_lifting_v1", "phase": "atmospheric_reentry", "source": (root / "reentry_lifting.py").read_text()},
+            {"kind": "upload_site_autonomy", "name": "site_fdir_overclock_v3", "source": (root / "site_fdir_universal.py").read_text()},
+            {
+                "kind": "design_parametric_vehicle",
+                "name": "bp_heavy_reusable_mk2",
+                "frame": "frame_launcher",
+                "stages": [
+                    {"name": "Heavy-S1", "propellant": "methalox", "propellant_mass_t": 650.0, "engine_count": 16, "thrust_per_engine_kn": 1300.0, "nozzle_expansion_ratio": 16.0, "reusable": True},
+                    {"name": "Vac-Hydrolox-S2", "propellant": "hydrolox", "propellant_mass_t": 320.0, "engine_count": 4, "thrust_per_engine_kn": 880.0, "nozzle_expansion_ratio": 120.0, "reusable": False},
+                ],
+                "fairing": {"diameter_m": 7.5, "length_m": 18.0, "max_q_pa": 58000.0},
+                "cargo_capacity_t": 60.0,
+            },
+            {
+                "kind": "design_parametric_vehicle",
+                "name": "bp_lunar_heavy_tug_72t",
+                "frame": "frame_orbital",
+                "stages": [{"name": "TLI-Hydrolox", "propellant": "hydrolox", "propellant_mass_t": 72.0, "engine_count": 2, "thrust_per_engine_kn": 220.0, "nozzle_expansion_ratio": 110.0, "reusable": False}],
+                "cargo_capacity_t": 30.0,
+                "radiator_area_m2": 22.0,
+                "solar_area_m2": 16.0,
+            },
+            {
+                "kind": "design_parametric_vehicle",
+                "name": "bp_cislunar_tug_36t",
+                "frame": "frame_orbital",
+                "stages": [{"name": "CisLunar-Hydrolox", "propellant": "hydrolox", "propellant_mass_t": 36.0, "engine_count": 2, "thrust_per_engine_kn": 120.0, "nozzle_expansion_ratio": 100.0, "reusable": False}],
+                "cargo_capacity_t": 22.0,
+                "radiator_area_m2": 18.0,
+                "solar_area_m2": 12.0,
+            },
+            {
+                "kind": "design_parametric_vehicle",
+                "name": "bp_lunar_return_capsule_v1",
+                "frame": "frame_orbital",
+                "stages": [{"name": "TEI-Hydrolox", "propellant": "hydrolox", "propellant_mass_t": 5.5, "engine_count": 2, "thrust_per_engine_kn": 45.0, "nozzle_expansion_ratio": 80.0, "reusable": False}],
+                "heatshield": {"diameter_m": 5.2, "ablator_mass_t": 2.5, "lift_to_drag": 0.5, "has_chutes": True},
+                "cargo_capacity_t": 10.0,
+            },
+            {"kind": "register_blueprint", "name": "bp_leo_shipyard_hub_v1", "frame": "frame_shipyard", "modules": ["shipyard_core", "solar_array", "solar_array", "radiator", "battery_bank"]},
+            {"kind": "register_blueprint", "name": "bp_ff_spares_fabricator", "frame": "frame_orbital", "modules": ["fabricator", "solar_array", "solar_array", "radiator", "battery_bank"]},
+            {"kind": "register_blueprint", "name": "bp_lunar_south_pole_isru_mk1", "frame": "frame_static", "modules": ["extractor", "processor", "fabricator", "mass_driver", "solar_array", "solar_array", "battery_bank", "radiator", "comms_relay"]},
+        ]
+        await self.client.dispatch_actions(key, actions, workflow_id="boot-seed", current_tick=tick)
+        self.db.kv_set("auto_seeded_sw_bps", True)
 
     def _load_site_fdir_source(self) -> str:
         src = (FLIGHT_SW_DIR / "site_fdir_universal.py").read_text(encoding="utf-8")
@@ -204,6 +262,10 @@ class DeterministicFastLoop:
             return
 
         self._tick_errors = set()
+
+        # 1.05 Auto-seed verified flight software & blueprints once on fresh mid-match companies
+        if os.environ.get("AUTO_SEED_COMPANY", "").strip().lower() in ("1", "true", "yes") and not self.db.kv_get("auto_seeded_sw_bps"):
+            await self._guarded("auto_seed", tick, self._ensure_seeded_sw_and_blueprints, tick)
 
         # 1.1 Durable layer: started in the background and never awaited, so it cannot delay or break this tick.
         if self.durable is not None:

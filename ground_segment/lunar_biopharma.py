@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -40,6 +41,7 @@ TUG_36T_BLUEPRINT = "bp_cislunar_tug_36t"
 LUNAR_ISRU_BLUEPRINT = "bp_lunar_south_pole_isru_mk1"
 LUNAR_CAPSULE_BLUEPRINT = "bp_lunar_return_capsule_v1"
 FABRICATOR_BLUEPRINT = "bp_ff_spares_fabricator"
+SHIPYARD_BLUEPRINT = "bp_leo_shipyard_hub_v1"
 
 SITE_FDIR_PROGRAM = "site_fdir_overclock_v3"
 ASCENT_PROGRAM = "ascent_universal_v1"
@@ -185,12 +187,9 @@ class LunarBiopharmaGuild:
         return round(min(max_az, max(min_az, az)), 2)
 
     def _staging_orbit_ok(self) -> bool:
-        """Never start a ~$850k lunar stack through a Kessler-critical staging orbit.
-
-        Reads kv "orbit_risk" (live /v1/catalog, written by ExploratorGuild just before this guild steps).
-        ponytail: transit only dwells a few ticks, so this is the Kessler line (15t debris, as Gate 3,
-        or ~100% risk), not the 25% station-deploy cap. No data yet = allowed, as before.
-        """
+        """Never start a ~$850k lunar stack through a Kessler-critical staging orbit unless transit override is enabled."""
+        if os.environ.get("LUNAR_ALLOW_KESSLER_TRANSIT", "").strip().lower() in ("1", "true", "yes"):
+            return True
         r = (self.db.kv_get("orbit_risk", {}) or {}).get(STAGING_HUB) or {}
         return float(r.get("debris_t", 0.0) or 0.0) < 15.0 and float(r.get("risk_pct", 0.0) or 0.0) < 90.0
 
@@ -257,15 +256,21 @@ class LunarBiopharmaGuild:
         active_wfs = [
             w
             for w in self.db.list_workflows(active_only=True)
-            if w["kind"] in ("auto_lunar_isru_bootstrap", "auto_llo_fuel_contingency", "auto_llo_capsule_bootstrap")
+            if w["kind"] in ("auto_llo_shipyard_bootstrap", "auto_lunar_isru_bootstrap", "auto_llo_fuel_contingency", "auto_llo_capsule_bootstrap")
         ]
         for wf in active_wfs:
-            if wf["kind"] == "auto_lunar_isru_bootstrap":
+            if wf["kind"] == "auto_llo_shipyard_bootstrap":
+                await advance_unless_held(self.db, self._advance_llo_shipyard_bootstrap, wf, telem, new_receipts)
+            elif wf["kind"] == "auto_lunar_isru_bootstrap":
                 await advance_unless_held(self.db, self._advance_isru_bootstrap, wf, telem, new_receipts)
             elif wf["kind"] == "auto_llo_fuel_contingency":
                 await advance_unless_held(self.db, self._advance_fuel_contingency, wf, telem, new_receipts)
             elif wf["kind"] == "auto_llo_capsule_bootstrap":
                 await advance_unless_held(self.db, self._advance_capsule_bootstrap, wf, telem, new_receipts)
+
+        # 1b. Self-start from zero: if no llo_shipyard exists yet, bootstrap llo_shipyard_1 at llo_depot first!
+        if not spawn_hold and not active_wfs and not self._has_llo_shipyard(telem):
+            await self._maybe_spawn_llo_shipyard_bootstrap(telem)
 
         # 2. Spawn ISRU bootstrap if we have llo_shipyard_1 but no Lunar surface ISRU yet
         if not spawn_hold and not active_wfs and self._has_llo_shipyard(telem) and not self._has_lunar_isru(telem):
@@ -339,6 +344,201 @@ class LunarBiopharmaGuild:
         cold = self.db.kv_get("last_cold_state", {}) or {}
         inv = (cold.get("inventories") or {}).get(STAGING_HUB) or {}
         return (float(inv.get("lox", 0.0) or 0.0), float(inv.get("lh2", 0.0) or 0.0))
+
+    # ------------------------------------------------------------------
+    # Workflow 0: Self-Start LLO Shipyard Bootstrap (`auto_llo_shipyard_bootstrap`)
+    # ------------------------------------------------------------------
+
+    async def _maybe_spawn_llo_shipyard_bootstrap(self, telem: Dict[str, Any]) -> None:
+        tick = int(telem["tick"])
+        home_pad = str(telem.get("home_spaceport_id", "earth_mojave") or "earth_mojave")
+        last_try = int(self.db.kv_get("lunar_llo_yard_last_spawn_tick", -999) or -999)
+        if tick - last_try < 60:
+            return
+        if not self._staging_orbit_ok():
+            return
+        if not self._treasury_allows_spend(telem, 900_000.0, buffer_usd=100_000.0):
+            return
+        if not self._fleet_health_ok(telem):
+            return
+        wf_id = f"wf-llo-yard-{tick}"
+        if not self._acquire_pad_lease(home_pad, wf_id, tick, ttl=35):
+            return
+        spec = {
+            "home_pad": home_pad,
+            "staging_hub": STAGING_HUB,
+            "launch_az_deg": self._leo_return_azimuth_deg(),
+        }
+        ctx = {"started_tick": tick, "mk2_id": None, "tug_kit_id": None, "yard_kit_id": None, "tug_asm_id": None}
+        self.db.upsert_workflow(wf_id, "auto_llo_shipyard_bootstrap", "BUILD", spec, ctx, tick)
+        self.db.kv_set("lunar_llo_yard_last_spawn_tick", tick)
+        self.db.log_agent_decision(
+            tick,
+            "lunar_biopharma",
+            "llo_shipyard_bootstrap_start",
+            f"Self-starting Lunar Biopharma from zero: launching llo_shipyard_1 + cislunar tug to {LLO_HUB} via {home_pad} (az={spec['launch_az_deg']} deg).",
+            {"wf_id": wf_id, "cash_usd": telem.get("cash_usd")},
+        )
+
+    async def _advance_llo_shipyard_bootstrap(
+        self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]
+    ) -> None:
+        tick = int(telem["tick"])
+        wf_id = wf["workflow_id"]
+        state = wf["state"]
+        spec = wf["spec"]
+        ctx = wf["context"]
+        home_pad = spec["home_pad"]
+        weather_clear = (telem.get("home_weather") or {}).get("clearance") == "clear"
+
+        if state == "BUILD":
+            mk2_lbl = f"mk2_lloyard_{tick}"
+            tug_lbl = f"kit_yardtug_{tick}"
+            yard_lbl = f"kit_lloyard_{tick}"
+            key = f"lunar:{wf_id}:build"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "build_assembly", "blueprint_id": MK2_BLUEPRINT, "node_id": home_pad, "label": mk2_lbl, "packed": False, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": TUG_36T_BLUEPRINT, "node_id": home_pad, "label": tug_lbl, "packed": True, "insured": True},
+                    {"kind": "build_assembly", "blueprint_id": SHIPYARD_BLUEPRINT, "node_id": home_pad, "label": yard_lbl, "packed": True, "insured": True},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 405.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 49.0},
+                ]
+                res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                if not res.get("ok"):
+                    self._release_pad_lease(home_pad)
+                    self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error=f"build refused: {res}")
+                    return
+            ctx["mk2_label"] = mk2_lbl
+            ctx["tug_kit_label"] = tug_lbl
+            ctx["yard_kit_label"] = yard_lbl
+            self.db.upsert_workflow(wf_id, wf["kind"], "LAUNCH", spec, ctx, tick)
+
+        elif state == "LAUNCH":
+            for r in receipts:
+                if r.get("ok") and r.get("created_id"):
+                    s = str(r.get("summary", ""))
+                    if ctx.get("mk2_label") in s:
+                        ctx["mk2_id"] = r["created_id"]
+                    elif ctx.get("tug_kit_label") in s:
+                        ctx["tug_kit_id"] = r["created_id"]
+                    elif ctx.get("yard_kit_label") in s:
+                        ctx["yard_kit_id"] = r["created_id"]
+            if ctx.get("mk2_id") and ctx.get("tug_kit_id") and ctx.get("yard_kit_id") and weather_clear:
+                key = f"lunar:{wf_id}:launch"
+                if not self.db.has_dispatched(key):
+                    actions = [
+                        {"kind": "bind_flight_software", "assembly_id": ctx["mk2_id"], "phase": "ascent", "program_id": ASCENT_PROGRAM},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["mk2_id"], "phase": "booster_landing", "program_id": BOOSTER_PROGRAM},
+                        {
+                            "kind": "launch_transit",
+                            "assembly_id": ctx["mk2_id"],
+                            "destination_node": STAGING_HUB,
+                            "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
+                            "kits": [ctx["tug_kit_id"], ctx["yard_kit_id"]],
+                            "cargo": {"lox": 17.14, "lh2": 2.86},
+                            "weather_override": False,
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                ctx["launch_tick"] = tick
+                self.db.upsert_workflow(wf_id, wf["kind"], "DEPLOY_TUG", spec, ctx, tick)
+            elif tick - int(ctx.get("started_tick", tick)) > 30:
+                self._release_pad_lease(home_pad)
+                self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="LLO yard launch build timeout")
+
+        elif state == "DEPLOY_TUG":
+            if tick - int(ctx.get("launch_tick", tick)) < 3:
+                return
+            self._release_pad_lease(home_pad)
+            mk2_in_orbit = any(
+                str(a.get("assembly_id", "")) == str(ctx.get("mk2_id", "")) and str(a.get("node_id", "")) == STAGING_HUB and not a.get("in_transit")
+                for a in telem.get("assemblies", [])
+            )
+            if not mk2_in_orbit:
+                fail_msg = self._has_failure_for((str(ctx.get("mk2_label", "")), "rud", "crashed"), int(ctx.get("launch_tick", tick)))
+                if fail_msg or tick - int(ctx.get("launch_tick", tick)) > 12:
+                    self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error=f"LLO yard launch failed: {fail_msg or 'timeout'}")
+                return
+            tug_lbl = f"tug_lloyard_{tick}"
+            key = f"lunar:{wf_id}:deploy-tug"
+            if not self.db.has_dispatched(key):
+                await self.client.dispatch_actions(key, [{"kind": "deploy_kit", "kit_id": ctx["tug_kit_id"], "label": tug_lbl}], workflow_id=wf_id, current_tick=tick)
+            ctx["tug_asm_label"] = tug_lbl
+            ctx["deploy_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "SCAVENGE", spec, ctx, tick)
+
+        elif state == "SCAVENGE":
+            for r in receipts:
+                if r.get("ok") and r.get("created_id") and ctx.get("tug_asm_label") in str(r.get("summary", "")):
+                    ctx["tug_asm_id"] = r["created_id"]
+            if not ctx.get("tug_asm_id"):
+                for a in telem.get("assemblies", []):
+                    if str(a.get("label", "")) == str(ctx.get("tug_asm_label", "")) and str(a.get("node_id", "")) == STAGING_HUB:
+                        ctx["tug_asm_id"] = str(a["assembly_id"])
+            if not ctx.get("tug_asm_id"):
+                if tick - int(ctx.get("deploy_tick", tick)) > 10:
+                    self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="LLO yard tug deploy timeout")
+                return
+            key = f"lunar:{wf_id}:scavenge"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "bind_site_autonomy", "assembly_id": ctx["tug_asm_id"], "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "from_assembly_id": ctx["mk2_id"], "lox_tonnes": STAGE2_SCAVENGE_LOX_T, "lh2_tonnes": STAGE2_SCAVENGE_LH2_T},
+                    {"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "lox_tonnes": 17.14, "lh2_tonnes": 2.86},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["scavenge_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "TLI", spec, ctx, tick)
+
+        elif state == "TLI":
+            if tick - int(ctx.get("scavenge_tick", tick)) < 1:
+                return
+            plan = solve_cislunar_transfer(STAGING_HUB, LLO_HUB, tick)
+            key = f"lunar:{wf_id}:tli"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "scrap_assembly", "assembly_id": ctx["mk2_id"]},
+                    {
+                        "kind": "launch_transit",
+                        "assembly_id": ctx["tug_asm_id"],
+                        "destination_node": LLO_HUB,
+                        "kits": [ctx["yard_kit_id"]],
+                        "tof_hours": float(plan["tof_hours"]),
+                        "transfer_mode": str(plan["transfer_mode"]),
+                    },
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["tli_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "DEPLOY_SHIPYARD", spec, ctx, tick)
+
+        elif state == "DEPLOY_SHIPYARD":
+            arrived = any(
+                str(a.get("assembly_id", "")) == str(ctx.get("tug_asm_id", "")) and str(a.get("node_id", "")) == LLO_HUB and not a.get("in_transit")
+                for a in telem.get("assemblies", [])
+            )
+            if not arrived:
+                if tick - int(ctx.get("tli_tick", tick)) > 45:
+                    self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="LLO shipyard TLI timeout")
+                return
+            key = f"lunar:{wf_id}:deploy-yard"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "deploy_kit", "kit_id": ctx["yard_kit_id"], "label": "llo_shipyard_1"},
+                    {"kind": "bind_site_autonomy", "assembly_id": "llo_shipyard_1", "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "set_policy", "assembly_id": "llo_shipyard_1", "recipe": "zero_g_biopharma", "enabled": True, "duty_cycle": 1.0},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            self.db.upsert_workflow(wf_id, wf["kind"], "COMPLETED", spec, ctx, tick)
+            self.db.log_agent_decision(
+                tick,
+                "lunar_biopharma",
+                "llo_shipyard_deployed",
+                f"Deployed llo_shipyard_1 at {LLO_HUB}! Auto-triggering Lunar ISRU bootstrap next tick.",
+                {"wf_id": wf_id},
+            )
 
     # ------------------------------------------------------------------
     # Workflow 1: 2-Launch <=38t ISRU Bootstrap (leo_return -> llo_depot -> shackleton_rim)
@@ -1389,7 +1589,7 @@ class LunarBiopharmaGuild:
         active_wfs = [
             w
             for w in self.db.list_workflows(active_only=True)
-            if w["kind"] in ("auto_lunar_isru_bootstrap", "auto_llo_fuel_contingency", "auto_llo_capsule_bootstrap")
+            if w["kind"] in ("auto_llo_shipyard_bootstrap", "auto_lunar_isru_bootstrap", "auto_llo_fuel_contingency", "auto_llo_capsule_bootstrap")
         ]
         return {
             "active": True,
