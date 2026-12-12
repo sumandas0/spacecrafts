@@ -53,6 +53,8 @@ uv run --no-sync python tools/market.py scan      # four free GETs, stored; the 
 uv run --no-sync python tools/market.py report    # from the recording only
 uv run --no-sync python tools/postmortem.py auto --adopt-passing   # if a new loss was recorded: investigate, replay the rules, adopt those that pass
 uv run --no-sync python tools/campaign.py --db history.db design   # cost a staged export campaign for the empty Earth markets
+uv run --no-sync python tools/di.py --db history.db sync          # Durable Intelligence: undertaking, rules and current facts (needs DURABLE_API_URL / DURABLE_API_KEY / DI_PROJECT_ID)
+uv run --no-sync python tools/finance.py --db history.db plan     # finance agent: risk posture, supervisor settings and what to fund now
 uv run --no-sync python tools/swarm.py run        # run the whole advisory swarm unattended: restarts dead agents, writes swarm_status.json
 uv run --no-sync python tools/swarm.py status     # exit 0 healthy, 1 not healthy, 2 never ran
 uv run --no-sync python tools/explore.py --db history.db sweep          # explorer agents: rank destinations per region (catalog via the hosted MCP server)

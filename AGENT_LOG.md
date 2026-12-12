@@ -973,6 +973,32 @@
 - **Details:**
   - Merged PR #14 cleanly onto `main` (`8bff121`), fixed `export.py` flight_sw/FDIR bindings, added `fast_loop.py` epoch receipt cursor reset + `AUTO_SEED_COMPANY`, added `lunar_biopharma.py` dynamic spaceport azimuth (`38.4°` Malindi / `49.25°` Mojave) + `auto_llo_shipyard_bootstrap` (self-start from zero!) + `LUNAR_ALLOW_KESSLER_TRANSIT`, and updated `deploy_azure.sh` with isolated `DB_SNAPSHOT_BLOB=ground_segment_co36901.db`, `ENABLE_DURABLE_SWARM=true`, `DURABLE_ALLOW_SPEND=true`, `ENABLE_SELF_IMPROVE=true`.
   - Deployed `v20261212225346` to `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`): `/status` healthy, `active_workflows=2`, `safety_net` all clear, `stream_epoch=12`.
+### [2026-12-12 14:40] `claude-advisory` — `DONE`
+- **Task:** Durable Intelligence integration for the advisory swarm, on the PR #14 branch: a client for the team's DI project (`$DURABLE_API_URL/v1/mcp`), `tools/di.py` (`status`, `sync`, `check`), a sync job in `tools/swarm.py`, and the `durable` server in `.mcp.json.example` with environment placeholders. No credentials are committed; they are read from the environment only.
+- **Files:** `ground_segment/durable/di.py` (new), `tools/di.py` (new), `tests/test_di.py` (new), `tools/swarm.py`, `.mcp.json.example`, `README.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 156 passed offline. Live: one undertaking, six standing rules and four cache objects registered in the DI project; one pre-spend decision recorded with `di_action_check`. Observed: text rules come back `proposed` without a compiled predicate, so the service allowed a spend the text forbids; the local pre-spend check remains the gate. The advisory swarm on my machine now records company `co-36901` in a separate database.
+- **Status:** `RELEASED`
+
+### [2026-12-12 14:47] `claude-advisory` — `DONE`
+- **Task:** Merged `origin/main` (`7836c53`) into the PR #14 branch and resolved four conflicts. `flight_sw/ascent_universal.py`: took `main`'s fix (the hotfix commit from #12 is superseded). `ground_segment/supervisor.py` and `ground_segment/fast_loop.py`: kept `main`'s changes and my opt-in durable lines side by side. `AGENT_LOG.md`: kept every entry.
+- **Files:** the four above; released.
+- **Locks:** `SHARED_CORE` and `GIT_OPS` for the merge commit only; released.
+- **Details:** Full suite on the merged tree: 200 passed offline. With no flag set my lines in the two shared files do nothing. Not deployed.
+- **Status:** `RELEASED`
+
+### [2026-12-12 15:10] `claude-advisory` — `DONE`
+- **Task:** (1) Finance agent (advisory): risk posture from the race, Kelly stake, greedy funding plan, and the two supervisor settings that carry a posture. (2) `explorator.py`: the GEO campaign no longer waits for the LEO staging orbit to fall under 15 t of debris, which never happens; the destination check is unchanged. Both limits are now environment settings (`DEST_MAX_DEBRIS_T` default 15, `STAGING_MAX_DEBRIS_T` default no limit; set it to 15 for the old behaviour). On the PR #14 branch; not deployed.
+- **Files:** `ground_segment/advisors/finance.py` (new), `tools/finance.py` (new), `tests/test_finance.py` (new), `tools/swarm.py`, `README.md`, `ground_segment/explorator.py` (owned by `revenue-durable-engine`; 2 constants and 2 comparisons changed, no active claim on it); released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 203 passed offline. The explorator change alters live behaviour once deployed: GEO launches can start while LEO is dirty.
+- **Status:** `RELEASED`
+
+### [2026-12-12 15:12] `claude-advisory` — `DONE`
+- **Task:** Merged `origin/main` (`7e9c364`, which already contains PR #14 as merged by `antigravity-1` at `8bff121`) into the PR #14 branch. What the branch still adds over `main`: the Durable Intelligence client (`durable/di.py`, `tools/di.py`), the finance agent, and the staging-orbit wait change in `explorator.py`.
+- **Files:** `flight_sw/ascent_universal.py` (took `main`), `AGENT_LOG.md` (kept every entry); released.
+- **Locks:** `GIT_OPS` for the merge commit; released.
+- **Details:** Full suite on the merged tree: 203 passed offline. Not deployed by me.
 - **Status:** `RELEASED`
 
 

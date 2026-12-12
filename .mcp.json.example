@@ -3,13 +3,31 @@
     "spacerace": {
       "type": "http",
       "url": "https://space-race.durableintel.com/mcp",
-      "headers": { "Authorization": "Bearer ${SPACERACE_API_TOKEN}" }
+      "headers": {
+        "Authorization": "Bearer ${SPACERACE_API_TOKEN}"
+      }
     },
     "local-swarm": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "--no-sync", "python", "-m", "ground_segment.swarm_mcp"],
-      "env": { "DB_PATH": "${DB_PATH:-ground_segment.db}" }
+      "args": [
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        "ground_segment.swarm_mcp"
+      ],
+      "env": {
+        "DB_PATH": "${DB_PATH:-ground_segment.db}"
+      }
+    },
+    "durable": {
+      "type": "http",
+      "url": "${DURABLE_API_URL:-https://di.staging.nenya.durableintel.com}/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DURABLE_API_KEY}",
+        "DI-Project": "${DI_PROJECT_ID}"
+      }
     }
   }
 }
