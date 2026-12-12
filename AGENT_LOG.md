@@ -493,3 +493,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** From the local recording only; no live calls.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:49] `claude-advisory` — `CLAIM`
+- **Task:** Wire the opt-in durable layer into the supervisor behind `ENABLE_DURABLE_SWARM` (default off), on the PR #14 branch only. With the flag off the supervisor behaves exactly as before. No deploy, no live actions.
+- **Files:** `ground_segment/durable/runtime.py` (new), `tests/test_durable_runtime.py` (new), `ground_segment/fast_loop.py` (three lines: construct the runtime, kick it once per tick), `ground_segment/supervisor.py` (one line: restore the database from a checkpoint if one is configured), `ground_segment/advisors/explorer.py` (run the sweep off the event loop), `docs/DURABLE_SWARM.md` (append a "Wired" section)
+- **Locks:** `SHARED_CORE` (for the two small edits above), `GIT_OPS` (pushes to the PR #14 branch only)
+- **Details:** No other agent has an active claim on `SHARED_CORE` in `origin/main`'s log (last entries are `DONE`/`RELEASED`).
+- **Status:** `IN_PROGRESS`
