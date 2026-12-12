@@ -276,3 +276,10 @@
 - **Locks:** `GIT_OPS`, `SHARED_CORE`, `AZURE_DEPLOY`
 - **Details:** Verified all prior locks released in `AGENT_LOG.md` (`antigravity-1` released `AZURE_DEPLOY` at 12:32; `antigravity-revenue` released `GIT_OPS` at 12:26). Preserving all existing immunity guards (`client.py`, `mechanics.py`, `site_fdir_universal.py`) and PR #2 advisor review fixes.
 - **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:10] `claude-durable-swarm` — `CLAIM` + `DONE`
+- **Task:** Propose durable swarm layer (journaled workflows + capital allocator + DB checkpoint) as a PR for lead review. No live actions, no deploy.
+- **Files:** `ground_segment/durable/{__init__,engine,allocator,checkpoint,workflows}.py` (new), `tests/test_durable_swarm.py` (new), `docs/DURABLE_SWARM.md` (new), `AGENT_LOG.md`
+- **Locks:** none (did not touch `fast_loop.py`, `supervisor.py`, `deploy_azure.sh`, or Azure)
+- **Details:** New tests 9/9 PASS; full suite 78/78 PASS. Wiring is proposed in `docs/DURABLE_SWARM.md` for the lead to decide.
+- **Status:** `RELEASED`
