@@ -535,3 +535,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Full suite 153 passed offline. The workflow mirrors the action shapes of the hand-written biopharma flow in `explorator.py`; the reentry and sale receipt wording is not verified live.
 - **Status:** `RELEASED`
+
+### [2026-12-12 14:40] `claude-advisory` — `DONE`
+- **Task:** Durable Intelligence integration for the advisory swarm, on the PR #14 branch: a client for the team's DI project (`$DURABLE_API_URL/v1/mcp`), `tools/di.py` (`status`, `sync`, `check`), a sync job in `tools/swarm.py`, and the `durable` server in `.mcp.json.example` with environment placeholders. No credentials are committed; they are read from the environment only.
+- **Files:** `ground_segment/durable/di.py` (new), `tools/di.py` (new), `tests/test_di.py` (new), `tools/swarm.py`, `.mcp.json.example`, `README.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 156 passed offline. Live: one undertaking, six standing rules and four cache objects registered in the DI project; one pre-spend decision recorded with `di_action_check`. Observed: text rules come back `proposed` without a compiled predicate, so the service allowed a spend the text forbids; the local pre-spend check remains the gate. The advisory swarm on my machine now records company `co-36901` in a separate database.
+- **Status:** `RELEASED`
