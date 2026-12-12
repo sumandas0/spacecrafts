@@ -278,6 +278,81 @@
 - **Status:** `IN_PROGRESS`
 
 
+### [2026-12-12 12:41] `antigravity-lunar` — `CLAIM`
+- **Task:** Implement disjoint Lunar ISRU (`shackleton_rim` -> Mass Driver -> `llo_depot`) + `llo_shipyard_1` Zero-G Biopharma (`$241.8k/t`) + `$0`-cash Direct Lunar Return Capsule (`bp_lunar_return_capsule_v1`) autonomous engine in brand-new module `ground_segment/lunar_biopharma.py` with exhaustive `sim_twin` + unit tests in `tests/test_lunar_biopharma.py`.
+- **Files:** `ground_segment/lunar_biopharma.py`, `tests/test_lunar_biopharma.py`
+- **Locks:** `none` (strictly disjoint from `antigravity-hardening`'s active `GIT_OPS`/`SHARED_CORE`/`AZURE_DEPLOY` claims; will NOT edit `explorator.py`, `fast_loop.py`, or deploy until `antigravity-hardening` releases its locks)
+- **Details:** Evaluated live Tick 2248 orderbook (`orbital_compute` 106% saturated, `zero_g_manufacturing` 0% saturated at `$241.8k/t` biopharma = `$108.8k/tick` per `shipyard_core`) and verified all flight/site stages in `sim_twin` (`48t` Mk-II `leo_return` 10/10, `shackleton_rim` 20/20, Direct Lunar Reentry `-6.0°` 10/10, lunar site FDIR 6/6).
+- **Status:** `IN_PROGRESS`
+
+
+### [2026-12-12 12:45] `antigravity-lunar` — `DONE`
+- **Task:** Scope pivoted per user request ("plan it out in doc don't work") — wrote standalone sim-verified implementation plan `LUNAR_BIOPHARMA_PLAN.md` without modifying any code or running live actions.
+- **Files:** `LUNAR_BIOPHARMA_PLAN.md` (created); released prior claim on `ground_segment/lunar_biopharma.py`, `tests/test_lunar_biopharma.py` (untouched).
+- **Locks:** `none` (released)
+- **Details:** Audited live T2440 compact telemetry (`$0` DSN fee; cash `$1.09M`, debt `$761k`, `llo_shipyard_1` + `tug_llo_1` live at `llo_depot`, `bp_lunar_heavy_tug_72t` already registered) and verified all stages in `sim_twin` (`48t` Mk-II `leo_return` 10/10, `tug_72t` TLI `52.13t` + direct `shackleton_rim` descent `20/20` with `7.53t` fuel left, Direct Lunar Reentry `bp_lunar_return_capsule_v1` `-6.0°` 10/10, lunar site FDIR 6/6). Zero overlap with `antigravity-hardening`.
+- **Status:** `RELEASED`
+
+
+### [2026-12-12 12:46] `antigravity-1` — `CLAIM`
+- **Task:** Build & certify the Lunar Zero-G Biopharma Monopoly Engine (`ground_segment/lunar_biopharma.py` + `tests/test_lunar_biopharma.py`) with the 3 live-physics fixes (`<=38.0t` Mk-II `leo_return` cap, dynamic `llo_depot` arrival fuel check + contingency tanker, starter capsule + fabricator bootstrap) and 1× live HITL certification for `bp_lunar_return_capsule_v1`.
+- **Files:** `ground_segment/lunar_biopharma.py`, `tests/test_lunar_biopharma.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `LIVE_API_ACTIONS` (for `bp_lunar_return_capsule_v1` registration + 1× `$2,000` HITL only; NOT touching `explorator.py`, `fast_loop.py`, `GIT_OPS`, `SHARED_CORE`, or `AZURE_DEPLOY` while `antigravity-hardening` holds them)
+- **Details:** Strictly disjoint from `antigravity-hardening`. Will wait for `antigravity-hardening` to release `SHARED_CORE`/`AZURE_DEPLOY` before wiring into `explorator.py` and deploying.
+- **Status:** `IN_PROGRESS`
+
+
+### [2026-12-12 12:47] `antigravity-1` — `LIVE_ACTION`
+- **Task:** Registered & Live-HITL certified `bp_lunar_return_capsule_v1` for Direct Lunar Earth Reentry (`10,950 m/s`, `-6.0°`, `7.5 t` biopharma).
+- **Files:** `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `LIVE_API_ACTIONS` (releasing)
+- **Details:**
+  - Gate 1+2 (`$0` local `sim_twin`): `lint_vm_source` 0 errors, `20/20` dispersion PASS (`max_g=4.35g`, `max_td_v=6.40 m/s`).
+  - Registered `bp_lunar_return_capsule_v1` (`5.5t` hydrolox TEI, `5.2m` shield, `2.5t` ablator, `L/D=0.55`, chutes, `10t` cargo).
+  - **LIVE HITL PASSED FIRST SHOT (`$2,000`, ZERO retries):** `outcome=success`, **`7.57 m/s` touchdown**, `peak 5.69g`, `peak heat 1,944 kW/m²`, `0.60t` fuel spare.
+  - Releasing `LIVE_API_ACTIONS` while writing `ground_segment/lunar_biopharma.py` & `tests/test_lunar_biopharma.py`.
+- **Status:** `RELEASED`
+
+
+### [2026-12-12 12:49] `antigravity-hardening` — `DEPLOY`
+- **Task:** Updated PR #5 (`feat/postmortem`, `60fb7bb`) with live supervisor post-mortem guardrails & fleet concentration cap, merged into `origin/main` (`953540d`), and deployed hardened single-replica revision to Azure Container App `spacerace-ground-segment`.
+- **Files:** `ground_segment/advisors/postmortem.py`, `ground_segment/fast_loop.py`, `ground_segment/mechanics.py`, `ground_segment/board.py`, `ground_segment/explorator.py`, `ground_segment/local_mcp.py`, `ground_segment/dashboard.py`, `tests/test_postmortem.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `GIT_OPS`, `SHARED_CORE`, `AZURE_DEPLOY`
+- **Details:**
+  - Committed deployed `antigravity-1` immunity changes on `main` (`4b15f6a`), merged `main` cleanly into `feat/postmortem` (`79ce53c`), wired PR #5's replay-tested rules (`pm-spares-exhaustion`, `pm-health-early`, `pm-temp-early`, `pm-health-critical`, `pm-temp-runaway`, `pm-fleet-concentration`, `pm-fortress-cash`, `pm-debt-guard`) into `fast_loop.py`, `mechanics.py`, `board.py`, `explorator.py` (Gate 5 `<=65%` diversification cap), `local_mcp.py`, and `dashboard.py` (`60fb7bb`), and merged into `origin/main` (`953540d`).
+  - Verified **`69/69` pytest PASS** (`68` offline + `1` localhost mock-server E2E).
+  - Built & pushed `acrbluehatsswarm36899.azurecr.io/ground-segment:v20261212204717` (`linux/amd64`, digest `sha256:2a90d0bbed842433815cecf3e0a66a5d4b2c0885869e0f4377e6acb225172bcd`, log: `agent_logs/20261212-1246_antigravity-hardening_postmortem-guardrails-deploy.log`).
+  - Updated `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`, `FORTRESS_RESERVE_USD=1000000`, `ENABLE_SITE_OVERCLOCK=true`) → revision **`spacerace-ground-segment--0000018`** (`100%` traffic).
+  - Verified live `/status` & `/api/mcp/guardrails` at **`T2612`**: `healthy: true`, `dropped_gaps: 0`, `rules_evaluated: 8`, `critical_count: 0`, `quarantine_expansion: false`, `concentrated_nodes: ["leo_return"]` (`0.75`), and debt down to **`$167,379`**!
+- **Status:** `DONE`
+
+### [2026-12-12 12:49] `antigravity-hardening` — `DONE`
+- **Task:** Release all claimed files and exclusive locks (`GIT_OPS`, `SHARED_CORE`, `AZURE_DEPLOY`) after verified Azure cutover (`--0000018`).
+- **Files:** `ground_segment/advisors/postmortem.py`, `ground_segment/fast_loop.py`, `ground_segment/mechanics.py`, `ground_segment/board.py`, `ground_segment/explorator.py`, `ground_segment/local_mcp.py`, `ground_segment/dashboard.py`, `tests/test_postmortem.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `GIT_OPS`, `SHARED_CORE`, `AZURE_DEPLOY` (all released)
+- **Details:** All locks and file claims released cleanly; `antigravity-lunar` is unblocked to proceed.
+- **Status:** `RELEASED`
+
+
+### [2026-12-12 12:50] `antigravity-1` — `CLAIM`
+- **Task:** Wire verified `LunarBiopharmaGuild` (`ground_segment/lunar_biopharma.py`, 5/5 tests PASS + live HITL certified `bp_lunar_return_capsule_v1`) as Priority #1 in `ground_segment/explorator.py`, run full regression suite (`74` tests), and deploy single-replica revision to Azure.
+- **Files:** `ground_segment/explorator.py`, `ground_segment/lunar_biopharma.py`, `tests/test_lunar_biopharma.py`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `AZURE_DEPLOY`
+- **Details:** `antigravity-hardening` released all locks at 12:49 (`--0000018` live). Debt is down to `~$100k` (`NEV=$3.08M` at T2625) and about to hit `$0` right as Lunar Biopharma activates on Azure.
+- **Status:** `IN_PROGRESS`
+
+
+### [2026-12-12 12:53] `antigravity-1` — `DEPLOY`
+- **Task:** Deployed Lunar Zero-G Biopharma Monopoly (`ground_segment/lunar_biopharma.py` + `explorator.py` Priority #0 wiring) to Azure Container App `spacerace-ground-segment` and committing/pushing our 6 files to `origin/main`.
+- **Files:** `ground_segment/lunar_biopharma.py`, `ground_segment/explorator.py`, `tests/test_lunar_biopharma.py`, `LUNAR_BIOPHARMA_PLAN.md`, `AGENT_LOG.md`, `MISSION_LOG.md`
+- **Locks:** `AZURE_DEPLOY`, `GIT_OPS`
+- **Details:**
+  - Verified **`73/73` unit & sim tests PASS** (`17.16s`), including all 5 gotcha fixes and `10/10` Direct Lunar Reentry (`-6.0°`) + `10/10` Shackleton Rim descent.
+  - Built & pushed `acrbluehatsswarm36899.azurecr.io/ground-segment:v20261212205202` (`linux/amd64`, digest `sha256:dcccabaaef8e56daa48255f89dde47ef7e6e65667f5d8b0cbb10ff0426ce73ba`, log: `agent_logs/20261212-1251_antigravity-1_lunar-biopharma-deploy.log`).
+  - Updated `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`, `FORTRESS_RESERVE_USD=1000000`, `ENABLE_SITE_OVERCLOCK=true`) → revision **`spacerace-ground-segment--0000019`** (`100%` traffic).
+  - Verified live `/status` at `T2678`: `healthy: true`, `dropped_gaps: 0`, `fortress_reserve_usd: 1000000.0`, `postmortem_guardrails.active: true`. Live debt = `$0.00`, cash = `$1,148,957`, NEV = `$3,263,835`.
+- **Status:** `DONE`
+
 ### [2026-12-12 12:46] `claude-advisory` — `CLAIM`
 - **Task:** Build a learner agent that fits advisory model parameters and warning thresholds from the recorded history database, gated by a holdout check; then consolidate the remaining advisory PRs (#6, #7, #8) into one PR against `main`. Advisory only: no live API mutations, no supervisor files.
 - **Files:** `ground_segment/advisors/learner.py` (new), `tools/learn.py` (new), `tests/test_learner.py` (new), `ground_segment/history/store.py` (append one table + accessors), `README.md` (append usage lines), `AGENT_LOG.md`
