@@ -16,6 +16,9 @@ from .db import GroundDB, parse_assembly_comms_health
 from .lunar_biopharma import LunarBiopharmaGuild
 from .safety_net import advance_unless_held
 
+DEST_MAX_DEBRIS_T = float(os.environ.get("DEST_MAX_DEBRIS_T", "15"))
+STAGING_MAX_DEBRIS_T = float(os.environ.get("STAGING_MAX_DEBRIS_T", "inf"))
+
 log = logging.getLogger("spacerace.explorator")
 
 SITE_FDIR_PROGRAM = "site_fdir_overclock_v3"
@@ -803,10 +806,12 @@ class ExploratorGuild:
         if geo_count >= 24:
             return False
 
-        # Ensure both staging orbit (leo_freeflyer) and target (geo_ring) are clean (< 15t debris)
-        if float(self._clean_orbit_debris.get(geo_hub, 0.0)) >= 15.0:
+        # The destination must be clean (< DEST_MAX_DEBRIS_T). The staging orbit is only passed through for a
+        # few ticks, and low Earth orbit debris only grows: waiting for it to clear means never flying.
+        # STAGING_MAX_DEBRIS_T restores the old wait if set (it was 15).
+        if float(self._clean_orbit_debris.get(geo_hub, 0.0)) >= DEST_MAX_DEBRIS_T:
             return False
-        if float(self._clean_orbit_debris.get(leo_hub, 0.0)) >= 15.0:
+        if float(self._clean_orbit_debris.get(leo_hub, 0.0)) >= STAGING_MAX_DEBRIS_T:
             return False
 
         # Pre-time Earth launch so Mk-II arrives in LEO 1-8 ticks before an exact <= 23.6t Lambert window

@@ -969,3 +969,10 @@
 - **Locks:** `SHARED_CORE` and `GIT_OPS` for the merge commit only; released.
 - **Details:** Full suite on the merged tree: 200 passed offline. With no flag set my lines in the two shared files do nothing. Not deployed.
 - **Status:** `RELEASED`
+
+### [2026-12-12 15:10] `claude-advisory` — `DONE`
+- **Task:** (1) Finance agent (advisory): risk posture from the race, Kelly stake, greedy funding plan, and the two supervisor settings that carry a posture. (2) `explorator.py`: the GEO campaign no longer waits for the LEO staging orbit to fall under 15 t of debris, which never happens; the destination check is unchanged. Both limits are now environment settings (`DEST_MAX_DEBRIS_T` default 15, `STAGING_MAX_DEBRIS_T` default no limit; set it to 15 for the old behaviour). On the PR #14 branch; not deployed.
+- **Files:** `ground_segment/advisors/finance.py` (new), `tools/finance.py` (new), `tests/test_finance.py` (new), `tools/swarm.py`, `README.md`, `ground_segment/explorator.py` (owned by `revenue-durable-engine`; 2 constants and 2 comparisons changed, no active claim on it); released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 203 passed offline. The explorator change alters live behaviour once deployed: GEO launches can start while LEO is dirty.
+- **Status:** `RELEASED`

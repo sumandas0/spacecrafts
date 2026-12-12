@@ -17,6 +17,7 @@ What it runs, all against one history database:
     explore    tools/explore.py sweep --post    explorer agents, best probes into the proposal queue
     bets       tools/advise.py bets             sized, ranked expansion bets into the proposal queue
     postmortem tools/postmortem.py auto         on a new loss: investigate, replay the rules, adopt those that pass
+    finance    tools/finance.py plan            risk posture and what to fund now
     durable    tools/di.py sync                 undertaking, rules and current facts into the Durable Intelligence project
 
 Every 30 seconds it writes `swarm_status.json` next to the database: each agent's state, restart
@@ -160,6 +161,7 @@ def build(args: argparse.Namespace) -> tuple:
         Job("postmortem", [PY, "tools/postmortem.py", *db, "auto", "--adopt-passing",
                            "--max-model-calls", str(args.postmortem_model_calls)],
             args.postmortem_every, 300.0, first_after_s=90.0),
+        Job("finance", [PY, "tools/finance.py", *db, "plan"], args.bets_every, 180.0, first_after_s=75.0),
         Job("durable", [PY, "tools/di.py", *db, "sync"], args.durable_every, 120.0, first_after_s=120.0),
     ]
     return services, [j for j in jobs if j.every_s > 0]
