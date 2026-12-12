@@ -290,31 +290,6 @@ class LunarBiopharmaGuild:
                         current_tick=tick,
                     )
 
-        # 1a2. In BIOPHARMA_ONLY mode, if debt is 0 and cash < $2.1M while bootstrapping Lunar ISRU,
-        # draw a one-time $1.0M Venture Credit bridge so the $1.0M Fortress guard stays intact and ISRU launches fire!
-        if (
-            os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes")
-            and not self._has_lunar_isru(telem)
-            and float(telem.get("credit_debt", 0.0) or 0.0) < 1.0
-            and float(telem.get("cash_usd", 0.0) or 0.0) < 2_100_000.0
-            and self.config.growth_debt_cap_usd >= 1_000_000.0
-        ):
-            bridge_key = "lunar:biopharma-bridge-credit:v1"
-            if not self.db.has_dispatched(bridge_key):
-                await self.client.dispatch_actions(
-                    bridge_key,
-                    [{"kind": "draw_credit", "amount": 1_000_000.0}],
-                    workflow_id="lunar-bridge-credit",
-                    current_tick=tick,
-                )
-                self.db.log_agent_decision(
-                    tick,
-                    "lunar_biopharma",
-                    "biopharma_bridge_credit",
-                    "Drew $1.0M Venture Credit bridge to keep $1.0M Fortress intact and fire Lunar Biopharma ISRU bootstrap immediately!",
-                    {"cash_usd": telem.get("cash_usd")},
-                )
-
         # 1b. Self-start from zero: if no llo_shipyard exists yet, bootstrap llo_shipyard_1 at llo_depot first!
         if not spawn_hold and not active_wfs and not self._has_llo_shipyard(telem):
             await self._maybe_spawn_llo_shipyard_bootstrap(telem)

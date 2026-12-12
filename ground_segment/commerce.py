@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -150,7 +151,16 @@ class CommerceDesk:
                     )
                     summary["actions"] += 1
         elif debt > 100.0:
-            if (cash - debt) >= fortress_floor + 100_000.0:
+            # Never whipsaw-repay a growth credit draw immediately (credit draw itself spikes 1-tick cash delta),
+            # and in BIOPHARMA_ONLY mode keep the bridge cash until Lunar ISRU feedstock is live (or closing)!
+            biopharma_bridging = (
+                os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes")
+                and not closing
+                and not bool(self.db.kv_get("lunar_biopharma_feedstock_ready", False))
+            )
+            if (tick - self._last_credit_draw_tick < 30) or biopharma_bridging:
+                pass
+            elif (cash - debt) >= fortress_floor + 100_000.0:
                 pay_amt = round(debt * 1.005 + 500.0, 2)
                 key = f"dealer:repay-debt:{tick // 5}"
                 if not self.db.has_dispatched(key):
