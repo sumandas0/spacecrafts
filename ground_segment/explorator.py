@@ -149,6 +149,19 @@ class ExploratorGuild:
         ).fetchone()
         g4 = row is None
 
+        # Gate 5: Anti-Wipeout Diversification & Post-Mortem Node Block
+        # Never pile >65% of an established off-Earth fleet (>=6 stations) into a single orbit
+        # or deploy into a node currently blocked by replay-validated post-mortem guardrails!
+        off_earth = [
+            a for a in telem.get("assemblies", [])
+            if not a.get("in_transit") and not str(a.get("node_id", "")).startswith("earth")
+        ]
+        hub_count = sum(1 for a in off_earth if str(a.get("node_id", "")) == target_hub)
+        hub_share = (hub_count / len(off_earth)) if off_earth else 0.0
+        pm_state = self.db.kv_get("postmortem_guardrails", {}) or {}
+        pm_blocked = set(pm_state.get("blocked_nodes") or [])
+        g5 = (target_hub not in pm_blocked) and not (len(off_earth) >= 6 and hub_share > 0.65)
+
         report = {
             "tick": tick,
             "target_hub": target_hub,
@@ -156,9 +169,11 @@ class ExploratorGuild:
             "gate2_fleet_health": g2,
             "gate3_clean_orbit": g3,
             "gate4_pad_free": g4,
+            "gate5_diversified": g5,
+            "hub_fleet_share": round(hub_share, 3),
             "min_health": round(min_h, 3),
             "debris_t": round(debris_t, 2),
-            "all_green": bool(g1 and g2 and g3 and g4),
+            "all_green": bool(g1 and g2 and g3 and g4 and g5),
         }
         self.db.kv_set("frontier_gates", report)
         return report["all_green"], report

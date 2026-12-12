@@ -155,6 +155,7 @@ def create_dashboard_app(
                 "fortress_reserve_usd": cfg.fortress_reserve_usd,
                 "kelly_cap_frac": cfg.kelly_cap_frac,
                 "site_overclock_enabled": cfg.enable_site_overclock,
+                "postmortem_guardrails": tools.get_postmortem_guardrails(),
             },
         }
 
@@ -180,6 +181,7 @@ def create_dashboard_app(
             "day0_plan": db.kv_get("day0_plan"),
             "debris": tools.get_debris_status(current_tick=last_tick),
             "engineering": tools.get_engineering_status(),
+            "postmortem_guardrails": tools.get_postmortem_guardrails(),
         }
 
     @app.get("/api/mcp/overview")
@@ -189,6 +191,10 @@ def create_dashboard_app(
     @app.get("/api/mcp/engineering")
     def mcp_engineering() -> Dict[str, Any]:
         return tools.get_engineering_status()
+
+    @app.get("/api/mcp/guardrails")
+    def mcp_guardrails() -> Dict[str, Any]:
+        return tools.get_postmortem_guardrails()
 
     @app.get("/api/mcp/debris")
     def mcp_debris() -> Dict[str, Any]:

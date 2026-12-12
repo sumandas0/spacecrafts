@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .advisors.postmortem import DEFAULT_LIVE_GUARDRAILS, evaluate_live_rules
 from .board import TechnocratBoard
 from .catalog_compiler import CatalogCompiler
 from .client import SpaceRaceClient
@@ -40,6 +41,8 @@ class DeterministicFastLoop:
             config, db, client, load_site_fdir_source=self._load_site_fdir_source
         )
         self._compiler: Optional[CatalogCompiler] = None
+        self._last_pm_log_tick: int = -100
+        self._last_pm_sig: str = ""
 
     @property
     def _nodes_without_robotic_repair(self) -> Dict[str, int]:
@@ -179,8 +182,13 @@ class DeterministicFastLoop:
         if self.config.dry_run:
             return
 
+        # 1.25 Evaluate replay-tested Post-Mortem Guardrails ($0, deterministic, <1 ms)
+        pm_report: Optional[Dict[str, Any]] = None
+        if tick > 25:
+            pm_report = self._evaluate_postmortem_guardrails(telem)
+
         # 1.5 P0 Engineering & Repair Swarm Reflex (<50 ms, $0 LLM): priority repairs, wreck-scrap & thermal guard
-        await self.mechanics.step_p0_reflex(telem)
+        await self.mechanics.step_p0_reflex(telem, postmortem_report=pm_report)
 
         # 2. Advance active Day-0 workflows deterministically
         for wf in self.db.list_workflows(active_only=True):
@@ -192,13 +200,68 @@ class DeterministicFastLoop:
         # 3. Layer 4 Engineering Ops, Commerce, Technocrat Board & Guilds (active once past Day-0 bootstrap)
         if tick > 25:
             # Always run Engineering Swarm ops (continuous FDIR auto-binding, fabricate_parts & spares shuttles)
-            # even when expansion is quarantined by the Board!
+            # even when expansion is quarantined by the Board or Post-Mortem Guardrails!
             await self.mechanics.step_engineering_ops(telem, new_receipts)
             commerce_summary = await self.commerce.step(telem)
-            decree = await self.board.step(telem, commerce_summary)
-            quarantined = bool(decree and decree.get("quarantine_expansion"))
+            decree = await self.board.step(telem, commerce_summary, postmortem_report=pm_report)
+            quarantined = bool(
+                (decree and decree.get("quarantine_expansion"))
+                or (pm_report and pm_report.get("quarantine_expansion"))
+            )
             if not quarantined:
                 await self.explorator.step(telem, new_receipts, self.commerce.macro_rankings)
+
+    def _evaluate_postmortem_guardrails(self, telem: Dict[str, Any]) -> Dict[str, Any]:
+        """Run replay-validated post-mortem rules against live GroundDB telemetry and recent receipts ($0)."""
+        tick = int(telem["tick"])
+        failed_rows = self.db.conn.execute(
+            "SELECT summary FROM action_receipts WHERE ok = 0 AND tick BETWEEN ? AND ?",
+            (tick - 15, tick),
+        ).fetchall()
+        failed_summaries = [str(r["summary"]) for r in failed_rows]
+
+        debris_states = self.db.get_node_debris_states(current_tick=tick)
+        risk_map: Dict[str, float] = {}
+        for nid, st in debris_states.items():
+            lvl = str(st.get("risk_level", "LOW"))
+            deb_t = float(st.get("estimated_debris_t", 0.0) or 0.0)
+            if lvl == "KESSLER_CRITICAL":
+                risk_map[nid] = 100.0
+            elif lvl == "HIGH":
+                risk_map[nid] = max(60.0, min(100.0, deb_t * 3.0))
+            elif lvl == "ELEVATED":
+                risk_map[nid] = max(25.0, min(100.0, deb_t * 2.5))
+            else:
+                risk_map[nid] = min(100.0, deb_t * 2.5)
+
+        rules = list(DEFAULT_LIVE_GUARDRAILS)
+        extra_adopted = self.db.kv_get("adopted_postmortem_rules", [])
+        if isinstance(extra_adopted, list):
+            rules.extend(r for r in extra_adopted if isinstance(r, dict))
+
+        report = evaluate_live_rules(
+            telem,
+            failed_summaries,
+            node_risk=risk_map,
+            rules=rules,
+            fortress_floor_usd=self.config.fortress_reserve_usd,
+        )
+        self.db.kv_set("postmortem_guardrails", report)
+
+        if report["firing"]:
+            sig = ",".join(sorted(str(f["id"]) for f in report["firing"]))
+            if sig != self._last_pm_sig or (tick - self._last_pm_log_tick >= 20):
+                self._last_pm_sig = sig
+                self._last_pm_log_tick = tick
+                top_titles = "; ".join(f"{f['id']}={f['value']}" for f in report["firing"][:4])
+                self.db.log_agent_decision(
+                    tick,
+                    "postmortem_guard",
+                    "rule_trip",
+                    f"{report['firing_count']} guardrail(s) firing (quarantine={report['quarantine_expansion']}): {top_titles}",
+                    {"firing": report["firing"][:6], "blocked_nodes": report["blocked_nodes"]},
+                )
+        return report
 
     async def _maybe_upgrade_fleet_site_fdir(self, telem: Dict[str, Any]) -> None:
         """Backward-compatible hook delegating to EngineeringRepairSwarm continuous FDIR guardian."""
