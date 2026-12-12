@@ -40,6 +40,10 @@ def _sub(a: Vec, b: Vec) -> Vec:
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
 
+def _dot(a: Vec, b: Vec) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
 def _cross(a: Vec, b: Vec) -> Vec:
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
@@ -99,7 +103,7 @@ def scan_earth_orbit_transfer(
     tick_start: int,
     *,
     n_ticks: int = 24,
-    tof_min_h: float = 0.6,
+    tof_min_h: float = 1.0,  # /docs/physics enforces tof_hours in 1.0..=200000.0
     tof_max_h: float = 14.0,
     tof_step_h: float = 0.05,
     top_k: int = 3,
@@ -144,10 +148,14 @@ def scan_earth_orbit_transfer(
 def _transfer_perigee_km(r: Vec, v: Vec, mu: float) -> float:
     rn = _norm(r)
     energy = 0.5 * _norm(v) ** 2 - mu / rn
-    if energy >= 0.0:
-        return rn  # escape arc: closest approach on this leg is not below the start radius
-    sma = -mu / (2.0 * energy)
     h = _norm(_cross(r, v))
+    if energy >= 0.0:
+        if _dot(r, v) >= 0.0:
+            return rn  # outbound escape arc: closest approach is at departure radius
+        p = (h * h) / mu
+        ecc = math.sqrt(max(1.0, 1.0 + 2.0 * energy * h * h / (mu * mu)))
+        return p / (1.0 + ecc)
+    sma = -mu / (2.0 * energy)
     ecc = math.sqrt(max(0.0, 1.0 - h * h / (mu * sma)))
     return sma * (1.0 - ecc)
 

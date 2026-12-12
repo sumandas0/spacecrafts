@@ -72,6 +72,8 @@ class SiteSimResult:
     max_ops_tick: int
     events: List[str] = field(default_factory=list)
     trace: List[Dict[str, Any]] = field(default_factory=list)
+    conjunctions_evaded: int = 0
+    debris_impacts: int = 0
 
 
 def simulate_site_autonomy(
@@ -158,6 +160,8 @@ def simulate_site_autonomy(
     duty_sum = 0.0
     events: List[str] = []
     trace: List[Dict[str, Any]] = []
+    conjunctions_evaded = 0
+    debris_impacts = 0
     last_power_ratio = 1.0
     last_thermal_ratio = 1.0
 
@@ -234,6 +238,7 @@ def simulate_site_autonomy(
             solar_flux = 0.72
             t_env = 250.0
             t_sink = 235.0
+            collision_risk_pct = rng.uniform(0.35, 0.75)
             if tick in (8, 19, 31, 47, 61):
                 collision_risk_pct = rng.uniform(2.5, 6.5)
                 anomaly_code = "DEBRIS_CONJUNCTION"
@@ -372,12 +377,20 @@ def simulate_site_autonomy(
         elif edac_seu_count > 3:
             health -= 0.015
 
-        if collision_risk_pct > 1.0:
+        if collision_risk_pct > 0.25:
             if bool(cmd.get("evade_conjunction", False)):
-                events.append(f"t={tick} Evaded conjunction ({collision_risk_pct:.1f}%)")
+                conjunctions_evaded += 1
+                if collision_risk_pct > 1.0:
+                    events.append(f"t={tick} Evaded conjunction ({collision_risk_pct:.1f}%)")
             else:
-                health -= 0.18 * (collision_risk_pct / 3.0)
+                debris_impacts += 1
+                dmg = 0.18 * (collision_risk_pct / 3.0) if collision_risk_pct > 1.0 else 0.03 * collision_risk_pct
+                health -= dmg
                 events.append(f"t={tick} DEBRIS IMPACT! risk={collision_risk_pct:.1f}%")
+
+        # Ambient Kessler shrapnel micro-wear when operating inside a heavily polluted shell (>= 5 t debris)
+        if orbital_debris_t >= 5.0 and scenario == "kessler_debris":
+            health -= 0.004
 
         if flare_active and duty > 0.30:
             health -= 0.03 * (duty - 0.30)
@@ -520,6 +533,7 @@ def simulate_site_autonomy(
                 scenario, "wrecked", False, tick + 1, min_health, health,
                 min_t, max_t, min_batt_pct, total_vented_t, duty_sum / (tick + 1),
                 vm.stats.max_ops_single_call, events, trace,
+                conjunctions_evaded, debris_impacts,
             )
 
     survived = min_health > 0.70 and total_vented_t < 0.5
@@ -538,6 +552,8 @@ def simulate_site_autonomy(
         max_ops_tick=vm.stats.max_ops_single_call,
         events=events,
         trace=trace,
+        conjunctions_evaded=conjunctions_evaded,
+        debris_impacts=debris_impacts,
     )
 
 

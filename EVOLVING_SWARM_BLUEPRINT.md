@@ -21,6 +21,11 @@
      - **Rescue is never vetoed:** `DESTRUCTION_RISK` proposals (repair / patch / decommission of an already-degraded asset) skip this filter and are ranked by which raises projected health most.
      - Overclocking (`> 1.0x`) is **forbidden** unless live HITL verified it AND `health >= 0.96` AND `fault_stress <= 0.20` AND spares are on-site.
      - **Never expand while sick:** If *any* active asset has `health < 0.90`, all Frontier Expansion is frozen until Mechanics restores green health.
+5. **Speed-of-Light, Store-and-Forward & 3-Tier Blackout Law:**
+   - **Zero-Lag Edge Survival:** Every off-Earth station/lander MUST bind `site_fdir_v1` atomically so onboard `step_site` survives `15–25`-tick solar conjunctions and farside blackouts at `0` lag.
+   - **No Duplicate Resends (`queued_commands`):** Any remote command acknowledged via `command_queued` (`queued_for_pass_tick`, `execute_tick`) is tracked in SQLite (`db.has_inflight_command()`) — NEVER resend or time out until `tick > execute_tick + 2` (use `cancel_queued_command` if aborted pre-uplink).
+   - **3-Tier Comms-Aware Health (`parse_assembly_comms_health()`):** `Mechanics` reads `high_gain_pass` (`health`), `low_rate_beacon` (`health_bucket` / `fault_flag`), and `occluded_blackout` (`BLACKOUT` → hold calmly until `next_pass_tick`, NEVER trigger false wreck panics during conjunction!).
+   - **Relay-First Deep Space:** Deep-space hubs (`llo_depot`, `low_mars_orbit`) carry a `comms_relay` for `1.35×` Friis `1/r²` bandwidth boost and up to `90%` DSN fee discount.
 
 ---
 

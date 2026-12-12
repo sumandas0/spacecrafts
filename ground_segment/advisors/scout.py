@@ -77,12 +77,13 @@ def wear_estimate(node_id: str, debris_t: Dict[str, float], observed_wear: Dict[
     """
     if node_id in observed_wear:
         return observed_wear[node_id]
-    if not observed_wear:
+    nonzero = {n: w for n, w in observed_wear.items() if w > 0.0}
+    if not nonzero:
         return 0.0025
     here = debris_t.get(node_id, 0.0)
-    ref = min(observed_wear, key=lambda n: (abs(debris_t.get(n, 0.0) - here), n))
+    ref = min(nonzero, key=lambda n: (abs(debris_t.get(n, 0.0) - here), n))
     scale = (DEBRIS_SMOOTHING_T + debris_t.get(node_id, 0.0)) / (DEBRIS_SMOOTHING_T + debris_t.get(ref, 0.0))
-    return observed_wear[ref] * scale
+    return nonzero[ref] * scale
 
 
 def power_sat_spec(modules_by_kind: Dict[str, Dict[str, Any]], manufacturing_mult: float) -> Dict[str, float]:
@@ -120,11 +121,13 @@ def rank_power_sat_options(
     modules = {m["kind"]: m for m in catalog["modules"]}
     ports = {s["id"]: s for s in catalog["earth_spaceports"]}
     home = ports[home_spaceport_id]
-    sat = power_sat_spec(modules, float(home.get("manufacturing_cost_mult", 1.0)))
+    mfg_mult = float(home.get("manufacturing_cost_mult", 1.0))
+    sat = power_sat_spec(modules, mfg_mult)
     sector = macro["sectors"]["beamed_energy"]
     spot = (catalog.get("spot_prices_by_hub") or {}).get(home_spaceport_id) or catalog.get("spot_prices_earth") or {}
     remaining = max(0, match_ticks - tick)
     debris = {nid: float(n.get("orbital_debris_t", 0.0)) for nid, n in nodes.items()}
+    orbital_wear = {n: w for n, w in observed_wear.items() if n in EARTH_ORBITAL_SHELLS}
 
     def reach(shell_id: str) -> tuple[Optional[str], float, float]:
         """Best pad for a direct launch into a shell: (pad, plane penalty m/s, payload t that arrives)."""
@@ -139,13 +142,13 @@ def rank_power_sat_options(
         mwh = economist.beam_mwh_per_sat_tick(dest, sat["transmitter_kw"])
         revenue = economist.beam_revenue_gain_per_tick(n * mwh, sector, our_beam_mwh)
         risk = float(nodes[dest].get("collision_risk_pct", 0.0))
-        wear = wear_estimate(dest, debris, observed_wear)
+        wear = wear_estimate(dest, debris, orbital_wear)
         upkeep = n * economist.upkeep_usd_per_station_tick(wear, parts_t_per_health_point, parts_usd_per_t, delivery_usd_per_t)
         return PowerSatOption(
             destination=dest, method=method, sats_per_flight=n, dv_ms=dv,
             depart_tick=plan.depart_tick if plan else None, tof_hours=plan.tof_hours if plan else None,
             collision_risk_pct=risk,
-            mwh_per_sat_tick=mwh, wear_per_tick=wear, wear_is_observed=dest in observed_wear,
+            mwh_per_sat_tick=mwh, wear_per_tick=wear, wear_is_observed=dest in orbital_wear,
             value=economist.MissionValue(f"{dest} via {method}", capex, revenue, upkeep, remaining),
             notes=notes,
         )
@@ -154,6 +157,8 @@ def rank_power_sat_options(
 
     # 1. Direct launches from each pad into LEO/SSO shells.
     for shell_id in DIRECT_LAUNCH_SHELLS:
+        if shell_id not in nodes:
+            continue
         best_pad, best_pen, lift = reach(shell_id)
         if best_pad is None or best_pen > MAX_DIRECT_PENALTY_MS:
             continue
@@ -167,9 +172,11 @@ def rank_power_sat_options(
 
     # 2. Tug transfers from orbits we can already reach to the higher shells.
     for dest in EARTH_ORBITAL_SHELLS:
-        if dest in DIRECT_LAUNCH_SHELLS:
+        if dest in DIRECT_LAUNCH_SHELLS or dest not in nodes:
             continue
         for origin in departure_nodes:
+            if origin not in nodes:
+                continue
             _, origin_pen, origin_lift = reach(origin)
             if origin_pen > MAX_DIRECT_PENALTY_MS:
                 continue
@@ -185,7 +192,7 @@ def rank_power_sat_options(
                     man.propellant_t * frac * float(spot.get(commodity, 0.0)) * ASK_MULTIPLIER
                     for commodity, frac in man.tug.propellant_mix.items()
                 )
-                capex = launch_usd + man.n_payloads * sat["cost_usd"] + man.tug.hardware_cost_usd + prop_usd
+                capex = launch_usd + man.n_payloads * sat["cost_usd"] + man.tug.hardware_cost_usd * mfg_mult + prop_usd
                 note = f"{man.propellant_t:.1f} t propellant, {man.lift_mass_t:.1f} of {origin_lift:.1f} t to {origin}"
                 options.append(make(dest, f"{engine} tug from {origin}", man.n_payloads, plan.dv_total_ms, capex, plan, note))
 
