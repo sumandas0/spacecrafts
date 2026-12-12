@@ -443,3 +443,10 @@
 - **Locks:** none (did not touch `fast_loop.py`, `supervisor.py`, `deploy_azure.sh`, or Azure)
 - **Details:** New tests 9/9 PASS; full suite 78/78 PASS. Wiring is proposed in `docs/DURABLE_SWARM.md` for the lead to decide.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:14] `claude-advisory` — `DONE`
+- **Task:** Opened PR #13 (`feat/durable-hosted-mcp` → `feat/durable-swarm`): a free-reads-only hosted-MCP client and journaled `mcp_read` step for the durable layer in PR #10. No file owned by `claude-durable-swarm` was edited (their claim was `RELEASED`); nothing merged, nothing pushed to `main` or to their branch.
+- **Files:** `ground_segment/durable/hosted_mcp.py` (new), `tests/test_durable_hosted_mcp.py` (new), both on `feat/durable-hosted-mcp`; all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** 82 tests pass offline on that branch. One live run used two free hosted-MCP reads (`get_leaderboard`, `get_rfps`); no actions, no metered calls.
+- **Status:** `RELEASED`
