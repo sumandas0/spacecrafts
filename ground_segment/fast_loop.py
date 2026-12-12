@@ -146,6 +146,62 @@ class DeterministicFastLoop:
             elif wf["kind"] == "antipodal_pad_and_dish":
                 await self._advance_antipodal_pad(wf, telem, new_receipts)
 
+    # ------------------------------------------------------------------
+    # Server-assigned ID tracking
+    # ------------------------------------------------------------------
+    # The live match server assigns program, blueprint, assembly and kit IDs and
+    # reports them as `created_id` on each `action_receipt`. Receipts for one batch
+    # arrive in action order, so we dispatch a batch, remember which action fills
+    # which role, then map the next N receipts back onto those roles.
+
+    LIFTER_BLUEPRINT = "bp_starter_lifter_mk1"
+
+    async def _dispatch_tracked(
+        self,
+        wf: Dict[str, Any],
+        ctx: Dict[str, Any],
+        key: str,
+        actions: List[Dict[str, Any]],
+        roles: List[Optional[str]],
+        tick: int,
+    ) -> None:
+        assert len(roles) == len(actions)
+        after_seq = self.db.max_receipt_seq()
+        await self.client.dispatch_actions(key, actions, workflow_id=wf["workflow_id"], current_tick=tick)
+        ctx["pending"] = {"key": key, "after_seq": after_seq, "roles": roles, "kinds": [a["kind"] for a in actions]}
+
+    def _collect_pending(self, ctx: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+        """Return the receipts for the pending batch once all have arrived (else None)."""
+        pending = ctx.get("pending")
+        if not pending:
+            return []
+        n = len(pending["roles"])
+        recs = self.db.recent_receipts(since_seq=int(pending["after_seq"]), limit=n)
+        if len(recs) < n:
+            return None
+        ids = ctx.setdefault("ids", {})
+        failures = ctx.setdefault("failures", [])
+        for role, kind, rec in zip(pending["roles"], pending["kinds"], recs):
+            if not rec["ok"]:
+                failures.append({"key": pending["key"], "kind": kind, "summary": rec["summary"]})
+                log.warning("Receipt FAILED for %s (%s): %s", kind, pending["key"], rec["summary"])
+            elif role and rec.get("created_id"):
+                ids[role] = str(rec["created_id"])
+        ctx["pending"] = None
+        return recs
+
+    @staticmethod
+    def _find_lifter(telem: Dict[str, Any], blueprint: str) -> Optional[str]:
+        for asm in telem.get("assemblies") or []:
+            if not isinstance(asm, dict):
+                continue
+            bp = str(asm.get("blueprint_id") or asm.get("blueprint") or "")
+            if bp == blueprint or blueprint in bp:
+                aid = asm.get("assembly_id") or asm.get("id")
+                if aid:
+                    return str(aid)
+        return None
+
     async def _advance_first_orbit(
         self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]
     ) -> None:
@@ -153,14 +209,18 @@ class DeterministicFastLoop:
         state = wf["state"]
         spec = wf["spec"]
         ctx = dict(wf["context"])
+        ids: Dict[str, str] = ctx.setdefault("ids", {})
         weather = telem.get("home_weather", {})
         clearance = str(weather.get("clearance", "clear"))
+        kit_spec = spec["flight1_payload_kit"]
+        home_id = spec["home_spaceport"]["id"]
+
+        def save(new_state: str, **kw: Any) -> None:
+            self.db.upsert_workflow(wf["workflow_id"], wf["kind"], new_state, spec, ctx, tick, **kw)
 
         if state == "UPLOAD_SOFTWARE":
             key = "wf-boot-flight1:upload-sw-v1"
             if not self.db.has_dispatched(key):
-                kit = spec["flight1_payload_kit"]
-                home_id = spec["home_spaceport"]["id"]
                 actions = [
                     {
                         "kind": "upload_flight_software",
@@ -181,9 +241,9 @@ class DeterministicFastLoop:
                     },
                     {
                         "kind": "register_blueprint",
-                        "name": kit["blueprint_name"],
-                        "frame": kit["frame"],
-                        "modules": kit["modules"],
+                        "name": kit_spec["blueprint_name"],
+                        "frame": kit_spec["frame"],
+                        "modules": kit_spec["modules"],
                     },
                     {
                         "kind": "set_peering_policy",
@@ -195,50 +255,100 @@ class DeterministicFastLoop:
                     {"kind": "spot_trade", "node_id": home_id, "commodity": "lch4", "delta_tonnes": 91.0},
                     {"kind": "spot_trade", "node_id": home_id, "commodity": "lh2", "delta_tonnes": 16.0},
                 ]
-                await self.client.dispatch_actions(key, actions, workflow_id=wf["workflow_id"], current_tick=tick)
-                self.db.upsert_workflow(wf["workflow_id"], wf["kind"], "AWAITING_SW_RECEIPT", spec, ctx, tick)
+                roles = ["prog_ascent", "prog_booster", "prog_site", "bp_kit", None, None, None, None]
+                await self._dispatch_tracked(wf, ctx, key, actions, roles, tick)
+                save("AWAITING_SW_RECEIPT")
                 self.db.log_agent_decision(tick, "fast_loop", "bootstrap", "Uploaded VM software, blueprint & ordered starter fuel")
 
         elif state == "AWAITING_SW_RECEIPT":
-            if any(r["ok"] for r in receipts):
-                self.db.upsert_workflow(wf["workflow_id"], wf["kind"], "PACK_AND_REFUEL", spec, ctx, tick)
+            if self._collect_pending(ctx) is None:
+                return
+            # Fall back to the names we uploaded if the server did not echo IDs.
+            ids.setdefault("prog_ascent", "ascent_universal_v1")
+            ids.setdefault("prog_booster", "booster_asds_v1")
+            ids.setdefault("prog_site", "site_fdir_v1")
+            ids.setdefault("bp_kit", kit_spec["blueprint_name"])
+            save("ACQUIRE_LIFTER")
+
+        elif state == "ACQUIRE_LIFTER":
+            existing = self._find_lifter(telem, self.LIFTER_BLUEPRINT)
+            if existing:
+                ids["lifter"] = existing
+                save("BUILD_KIT")
+                return
+            key = "wf-boot-flight1:build-lifter-v1"
+            if not self.db.has_dispatched(key):
+                actions = [{
+                    "kind": "build_assembly",
+                    "blueprint_id": self.LIFTER_BLUEPRINT,
+                    "node_id": home_id,
+                    "label": "starter_lifter_1",
+                }]
+                await self._dispatch_tracked(wf, ctx, key, actions, ["lifter"], tick)
+                save("AWAITING_LIFTER_ID")
+
+        elif state == "AWAITING_LIFTER_ID":
+            if self._collect_pending(ctx) is None:
+                return
+            if "lifter" not in ids:
+                save("NEEDS_ATTENTION", last_error="build_assembly for starter lifter returned no created_id")
+                return
+            save("BUILD_KIT")
+
+        elif state == "BUILD_KIT":
+            key = "wf-boot-flight1:build-kit-v1"
+            if not self.db.has_dispatched(key):
+                actions = [{
+                    "kind": "build_assembly",
+                    "blueprint_id": ids["bp_kit"],
+                    "node_id": home_id,
+                    "label": "kit_flight1_cash_printer",
+                    "packed": True,
+                    "insured": False,
+                }]
+                await self._dispatch_tracked(wf, ctx, key, actions, ["kit"], tick)
+                save("AWAITING_KIT_ID")
+
+        elif state == "AWAITING_KIT_ID":
+            if self._collect_pending(ctx) is None:
+                return
+            if "kit" not in ids:
+                save("NEEDS_ATTENTION", last_error="build_assembly for payload kit returned no created_id")
+                return
+            save("PACK_AND_REFUEL")
 
         elif state == "PACK_AND_REFUEL":
             key = "wf-boot-flight1:pack-refuel-v1"
             if not self.db.has_dispatched(key):
-                kit = spec["flight1_payload_kit"]
-                home_id = spec["home_spaceport"]["id"]
+                lifter = ids["lifter"]
                 actions = [
                     {
-                        "kind": "build_assembly",
-                        "blueprint_id": kit["blueprint_name"],
-                        "node_id": home_id,
-                        "label": "kit_flight1_cash_printer",
-                        "packed": True,
-                        "insured": False,
-                    },
-                    {
                         "kind": "refuel_assembly",
-                        "assembly_id": "asm_starter_lifter_1",
+                        "assembly_id": lifter,
                         "lox_tonnes": 414.1,
                         "lch4_tonnes": 90.2,
                         "lh2_tonnes": 15.8,
                     },
                     {
                         "kind": "bind_flight_software",
-                        "assembly_id": "asm_starter_lifter_1",
+                        "assembly_id": lifter,
                         "phase": "ascent",
-                        "program_id": "ascent_universal_v1",
+                        "program_id": ids["prog_ascent"],
                     },
                     {
                         "kind": "bind_flight_software",
-                        "assembly_id": "asm_starter_lifter_1",
+                        "assembly_id": lifter,
                         "phase": "booster_landing",
-                        "program_id": "booster_asds_v1",
+                        "program_id": ids["prog_booster"],
                     },
                 ]
-                await self.client.dispatch_actions(key, actions, workflow_id=wf["workflow_id"], current_tick=tick)
-                self.db.upsert_workflow(wf["workflow_id"], wf["kind"], "AWAITING_WEATHER", spec, ctx, tick)
+                await self._dispatch_tracked(wf, ctx, key, actions, [None, None, None], tick)
+                save("AWAITING_REFUEL_RECEIPT")
+
+        elif state == "AWAITING_REFUEL_RECEIPT":
+            if self._collect_pending(ctx) is None:
+                return
+            save("AWAITING_WEATHER")
 
         elif state == "AWAITING_WEATHER":
             if clearance == "scrub":
@@ -250,45 +360,59 @@ class DeterministicFastLoop:
                 actions = [
                     {
                         "kind": "launch_transit",
-                        "assembly_id": "asm_starter_lifter_1",
+                        "assembly_id": ids["lifter"],
                         "destination_node": sh["shell_id"],
                         "launch_azimuth_deg": sh["launch_azimuth_deg"],
-                        "kits": ["kit_flight1_cash_printer"],
+                        "kits": [ids["kit"]],
                         "weather_override": False,
                     }
                 ]
-                await self.client.dispatch_actions(key, actions, workflow_id=wf["workflow_id"], current_tick=tick)
-                self.db.upsert_workflow(wf["workflow_id"], wf["kind"], "IN_FLIGHT", spec, ctx, tick)
+                await self._dispatch_tracked(wf, ctx, key, actions, [None], tick)
+                save("IN_FLIGHT")
                 self.db.log_agent_decision(
                     tick, "fast_loop", "launch",
-                    f"Launched LOADED Starter Lifter -> {sh['shell_id']} (az={sh['launch_azimuth_deg']} deg)",
+                    f"Launched LOADED Starter Lifter {ids['lifter']} -> {sh['shell_id']} (az={sh['launch_azimuth_deg']} deg)",
                 )
 
         elif state == "IN_FLIGHT":
-            flights = self.db.recent_flights(limit=5)
-            for fl in flights:
-                if fl["assembly_id"] == "asm_starter_lifter_1" and fl["phase"] == "ascent":
+            self._collect_pending(ctx)
+            for fl in self.db.recent_flights(limit=5):
+                if fl["assembly_id"] == ids.get("lifter") and fl["phase"] == "ascent":
                     if fl["outcome"] == "success":
-                        key = "wf-boot-flight1:deploy-kit-v1"
-                        if not self.db.has_dispatched(key):
-                            actions = [
-                                {"kind": "deploy_kit", "kit_id": "kit_flight1_cash_printer", "label": "orbital_cash_printer_1"},
-                                {"kind": "bind_site_autonomy", "assembly_id": "orbital_cash_printer_1", "program_id": "site_fdir_v1"},
-                                # Immediately draw post-orbit $2.5M credit line for antipodal pad + scale!
-                                {"kind": "draw_credit", "amount": 2_500_000.0},
-                            ]
-                            await self.client.dispatch_actions(key, actions, workflow_id=wf["workflow_id"], current_tick=tick)
                         ctx["orbit_achieved_tick"] = tick
                         ctx["booster_recovered"] = bool(fl["booster_recovered"])
-                        self.db.upsert_workflow(wf["workflow_id"], wf["kind"], "COMPLETED", spec, ctx, tick)
-                        self.db.log_agent_decision(
-                            tick, "fast_loop", "orbit_achieved",
-                            f"Orbit achieved! Deployed orbital_cash_printer_1 + drew $2.5M Venture Credit",
-                        )
+                        save("DEPLOY_KIT")
+                        self.db.log_agent_decision(tick, "fast_loop", "orbit_achieved", f"Orbit achieved by {ids['lifter']}")
                     else:
-                        self.db.upsert_workflow(
-                            wf["workflow_id"], wf["kind"], "NEEDS_GNC_DOCTOR", spec, ctx, tick, last_error=fl["diagnostic"]
-                        )
+                        save("NEEDS_GNC_DOCTOR", last_error=fl["diagnostic"])
+                    return
+
+        elif state == "DEPLOY_KIT":
+            key = "wf-boot-flight1:deploy-kit-v1"
+            if not self.db.has_dispatched(key):
+                actions = [{"kind": "deploy_kit", "kit_id": ids["kit"], "label": "orbital_cash_printer_1"}]
+                await self._dispatch_tracked(wf, ctx, key, actions, ["printer"], tick)
+                save("AWAITING_PRINTER_ID")
+
+        elif state == "AWAITING_PRINTER_ID":
+            if self._collect_pending(ctx) is None:
+                return
+            if "printer" not in ids:
+                save("NEEDS_ATTENTION", last_error="deploy_kit returned no created_id")
+                return
+            key = "wf-boot-flight1:bind-site-credit-v1"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "bind_site_autonomy", "assembly_id": ids["printer"], "program_id": ids["prog_site"]},
+                    # Immediately draw post-orbit $2.5M credit line for antipodal pad + scale!
+                    {"kind": "draw_credit", "amount": 2_500_000.0},
+                ]
+                await self._dispatch_tracked(wf, ctx, key, actions, [None, None], tick)
+            save("COMPLETED")
+            self.db.log_agent_decision(
+                tick, "fast_loop", "orbit_achieved",
+                f"Deployed {ids['printer']} with site autonomy + drew $2.5M Venture Credit",
+            )
 
     async def _advance_antipodal_pad(
         self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]

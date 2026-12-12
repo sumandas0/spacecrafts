@@ -45,6 +45,12 @@ class SpaceRaceClient:
                     continue
                 r.raise_for_status()
                 return r.json()
+            except httpx.HTTPStatusError as exc:
+                if 400 <= exc.response.status_code < 500:
+                    raise  # 4xx (other than 429, handled above) will not succeed on retry
+                last_exc = exc
+                if attempt < len(delays):
+                    await asyncio.sleep(delays[attempt])
             except Exception as exc:
                 last_exc = exc
                 if attempt < len(delays):
@@ -123,7 +129,15 @@ class SpaceRaceClient:
             raise DsnGuardBlockedError(reason)
         path = "/v1/company/state" if is_full else "/v1/company/telemetry"
         params = None if is_full else {"compact": 1}
-        res = await self._get_with_retry(path, params=params)
+        try:
+            res = await self._get_with_retry(path, params=params)
+        except httpx.HTTPStatusError as exc:
+            # /v1/company/state is described in the docs but absent from /v1/openapi.json.
+            # If the live server 404s it, fall back to the full telemetry snapshot.
+            if not (is_full and exc.response.status_code == 404):
+                raise
+            path = "/v1/company/telemetry"
+            res = await self._get_with_retry(path)
         self.db.record_dsn_poll(path, is_full=is_full, tick=max(current_tick, int(res.get("tick", current_tick))))
         return res
 

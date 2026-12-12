@@ -61,8 +61,11 @@ class StreamIngestor:
                         kind = msg.get("kind")
 
                         if kind == "hello":
-                            srv_epoch = int(msg["stream_epoch"])
-                            srv_latest = int(msg["latest_seq"])
+                            # The hello frame's fields are not formally documented: only
+                            # stream_epoch is confirmed. Default anything missing to our own
+                            # cursor so a schema surprise never crash-loops the ingestor.
+                            srv_epoch = int(msg.get("stream_epoch", epoch))
+                            srv_latest = int(msg.get("latest_seq", last_seq))
                             srv_tick = int(msg.get("current_tick", 0))
                             evicted = msg.get("buffer_evicted_before_seq")
 

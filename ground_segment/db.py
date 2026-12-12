@@ -360,6 +360,10 @@ class GroundDB:
             "assemblies": json.loads(row["assemblies_json"]),
         }
 
+    def max_receipt_seq(self) -> int:
+        row = self.conn.execute("SELECT MAX(seq) AS m FROM action_receipts").fetchone()
+        return int(row["m"]) if row and row["m"] is not None else 0
+
     def recent_receipts(self, since_seq: int = 0, limit: int = 50) -> List[Dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM action_receipts WHERE seq > ? ORDER BY seq ASC LIMIT ?", (since_seq, limit)
