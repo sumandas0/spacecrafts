@@ -401,3 +401,10 @@
 - **Locks:** `GIT_OPS` (released)
 - **Details:** Temporary worktree removed.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:02] `claude-advisory` — `DONE`
+- **Task:** Resolved PR #1's conflict with `main`: merged `origin/main` (`bf82adf`) into `feat/readonly-watchdog` in a separate worktree and pushed that branch only. Nothing merged, nothing pushed to `main`.
+- **Files:** `README.md` on `feat/readonly-watchdog` (kept both the watchdog section and the advisory sections); all released.
+- **Locks:** `GIT_OPS` (held for the push only; released)
+- **Details:** 82 tests pass offline on the merged branch. Claim and release logged together because the whole operation took about two minutes.
+- **Status:** `RELEASED`
