@@ -336,3 +336,45 @@ async def test_supervisor_enforces_postmortem_guardrails_and_concentration_cap(t
         assert rep_div["gate5_diversified"] is True
     finally:
         db.close()
+
+
+# ---- automatic trigger --------------------------------------------------------------------------
+
+def test_auto_investigates_a_new_loss_once_and_adopts_only_what_passes(store: HistoryStore, tmp_path: Path, capsys: Any,
+                                                                        monkeypatch: Any) -> None:
+    db = str(tmp_path / "history.db")
+    inc = cli.find_new_incident(store)
+    assert inc is not None and {a["assembly_id"] for a in inc["losses"]} == {"asm-1", "asm-2"}
+    assert inc["first_tick"] <= FIRST and inc["calm_from_tick"] == CALM_FROM
+
+    asked: List[Any] = []
+    one = dict(REPORT, rules=REPORT["rules"][:1], model="claude-fable-5-2")
+    monkeypatch.setattr(pm, "ask_model", lambda evidence, client=None, model="": asked.append(model) or one)
+    assert cli.main(["--db", db, "--json", "auto", "--adopt-passing"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert len(asked) == 1 and out["model"] == "claude-fable-5-2"
+    origins = {r["origin"] for r in out["rules"]}
+    assert origins == {"model", "learner"}                         # Claude's rules plus thresholds from the recording
+    adopted = [r for r in out["rules"] if r["adopted"]]
+    assert adopted and all(r["passes_gate"] for r in adopted)
+    assert not any(r["adopted"] for r in out["rules"] if not r["passes_gate"])
+    keys = [(r["kind"], r["node_id"], r["pattern"]) for r in store.rules("adopted")]
+    assert len(keys) == len(set(keys))                             # never two adopted rules on the same signal
+
+    # The same loss is not investigated twice.
+    assert cli.main(["--db", db, "auto", "--adopt-passing"]) == 0
+    assert "no new loss" in capsys.readouterr().out and len(asked) == 1
+
+
+def test_auto_falls_back_to_the_recording_when_the_model_is_unavailable(store: HistoryStore, tmp_path: Path, capsys: Any,
+                                                                        monkeypatch: Any) -> None:
+    def down(*a: Any, **k: Any) -> Dict[str, Any]:
+        raise RuntimeError("no credentials")
+
+    monkeypatch.setattr(pm, "ask_model", down)
+    assert cli.main(["--db", str(tmp_path / "history.db"), "--json", "auto"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["model"] == "none" and "no credentials" in out["model_error"]
+    assert out["rules"] and {r["origin"] for r in out["rules"]} == {"learner"}
+    assert not any(r["adopted"] for r in out["rules"])             # without --adopt-passing a person still decides
+    assert all(r["status"] == "proposed" for r in store.rules())

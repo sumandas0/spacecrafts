@@ -109,3 +109,50 @@ async def test_kick_never_blocks_the_tick_and_never_raises(tmp_path: Path) -> No
     assert rt.kick(3002, TELEM) is True
     await rt._task                                                   # the failure is logged, not raised
     assert rt.errors == 1
+
+
+# ---- self-improvement: a new loss becomes a guardrail the supervisor already reads -----------------
+
+async def test_a_new_loss_becomes_a_node_scoped_guardrail(tmp_path: Path) -> None:
+    from ground_segment.advisors.postmortem import DEFAULT_LIVE_GUARDRAILS, evaluate_live_rules
+    from ground_segment.durable.runtime import RULES_KEY, merge_auto_rules
+    from ground_segment.history.store import HistoryStore
+    from tests.test_postmortem import _incident
+
+    path = str(tmp_path / "g.db")
+    seed = HistoryStore(path)                 # the supervisor's own database, holding a recorded wipe-out
+    _incident(seed)
+    seed.close()
+
+    class Cfg(Config):
+        db_path = path
+
+    db = GroundDB(path)
+    db.kv_set(RULES_KEY, [{"id": "by-hand", "kind": "min_cash_usd", "threshold": 1.0}])
+    off = DurableRuntime(Cfg(), db, FakeClient(), hosted_mcp=FakeMcp())
+    off.company_id = "co-us"
+    await off.step(1070, dict(TELEM, tick=1070))
+    assert [r["id"] for r in db.kv_get(RULES_KEY)] == ["by-hand"]          # flag off: nothing is learned
+
+    rt = DurableRuntime(Cfg(), db, FakeClient(), hosted_mcp=FakeMcp(), self_improve=True)
+    rt.company_id = "co-us"
+    summary = await rt.step(1071, dict(TELEM, tick=1071))
+    rules = db.kv_get(RULES_KEY)
+    learned = [r for r in rules if r.get("auto")]
+    assert rules[0]["id"] == "by-hand" and learned and summary["new_rules"] == [r["id"] for r in learned]
+    assert all(r["node_id"] == "leo_freeflyer" and r["severity"] == "critical" and r["quarantine_expansion"] is False
+               and r["lead_ticks"] > 0 for r in learned)
+
+    # The supervisor's existing check picks them up: the node is blocked, nothing else is frozen.
+    sick = {"tick": 2000, "cash": 5e6, "assemblies": [
+        {"assembly_id": "a", "node_id": "leo_freeflyer", "health": 0.90, "bus_temp_k": 300.0},
+        {"assembly_id": "b", "node_id": "geo_ring", "health": 0.99, "bus_temp_k": 280.0}]}
+    report = evaluate_live_rules(sick, [], rules=list(DEFAULT_LIVE_GUARDRAILS) + learned)
+    assert report["blocked_nodes"] == ["leo_freeflyer"] and report["quarantine_expansion"] is False
+
+    # The same loss is not learned twice, and automatic rules expire and are capped.
+    await rt.step(1071 + rt.improve_every, dict(TELEM, tick=1071 + rt.improve_every))
+    assert len([r for r in db.kv_get(RULES_KEY) if r.get("auto")]) == len(learned)
+    assert merge_auto_rules(rules, [], tick=1069 + 1500 + 5) == [rules[0]]
+    many = [dict(learned[0], id=f"x{i}", pattern=f"p{i}") for i in range(10)]
+    assert len(merge_auto_rules([], many, tick=1071)) == 6

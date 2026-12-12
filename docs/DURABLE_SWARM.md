@@ -107,6 +107,7 @@ This is how the design fits the Durable Intelligence server contract:
 | `ENABLE_DURABLE_SWARM` | `false` | Turns the runtime on. `fast_loop.step_once` calls `durable.kick(tick, telem)` once per tick and does not wait for it. |
 | `DURABLE_ALLOW_SPEND` | `false` | Lets the capital allocator fund bids. Leave off until a guild posts bids instead of dispatching by itself. |
 | `DURABLE_CHECKPOINT_DIR` | unset | Snapshots the database there every `DURABLE_CHECKPOINT_EVERY_TICKS` and after every grant and send; `supervisor.py` restores from it on boot if the container has no database. |
+| `ENABLE_SELF_IMPROVE` | `false` | Every `DURABLE_IMPROVE_EVERY` (50) ticks, looks in the supervisor's own database for a loss no post-mortem has covered, learns warning thresholds from the calm period before it, replays them, scopes the survivors to the node where the loss happened, replays again, and appends them to `adopted_postmortem_rules`, which `_evaluate_postmortem_guardrails` already reads. Deterministic, no model call. |
 | `DURABLE_STANDINGS_EVERY` / `DURABLE_SWEEP_EVERY` | `100` / `250` ticks | How often the two read-only campaigns start. |
 
 With only `ENABLE_DURABLE_SWARM=true` the layer is live but cannot spend. It runs two journaled, read-only campaigns through the Durable Intelligence hosted MCP server: `standings_brief` and `frontier_sweep` (the explorer agents). Results are stored under the `durable_last_standings_brief`, `durable_last_frontier_sweep` and `durable_runtime` keys.
@@ -121,3 +122,9 @@ Safety properties, each covered by a test in `tests/test_durable_runtime.py`:
 To turn it on without a code change: `az containerapp update -n spacerace-ground-segment -g <rg> --set-env-vars ENABLE_DURABLE_SWARM=true` (a new revision, so the usual empty-database caveat applies unless the checkpoint share is mounted). `deploy_azure.sh` was not changed.
 
 Still to do before `DURABLE_ALLOW_SPEND=true` means anything: step 4 above (a guild posting bids), and timing the snapshot against the real database size, since it runs on the event loop.
+
+### What a learned rule does in the supervisor
+
+A published rule is `severity: critical`, `quarantine_expansion: false`, scoped to one node. While it fires, `evaluate_live_rules` puts that node in `blocked_nodes`, so the explorator does not expand into it and the spares guard sheds load there earlier. It does not set the fleet-wide quarantine. One side effect to know: a firing critical rule also makes the board convene (`board.py:43`), which is the existing behaviour for every critical rule.
+
+At most 6 automatic rules are kept, one per signal, and each expires 1,500 ticks after the loss it was learned from. Rules a person put in `adopted_postmortem_rules` are never removed.

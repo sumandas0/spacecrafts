@@ -3,6 +3,7 @@
     ENABLE_DURABLE_SWARM=true     turn it on (default off: the supervisor behaves exactly as before)
     DURABLE_ALLOW_SPEND=true      also let the capital allocator fund bids (default off)
     DURABLE_CHECKPOINT_DIR=/mnt/… also snapshot the database there, and restore from it on boot
+    ENABLE_SELF_IMPROVE=true      also learn warning rules from a new loss and hand them to the guardrails
 
 With only the first flag set the layer is live but cannot spend: the engine runs two read-only
 campaigns on a timer, both reading through the Durable Intelligence hosted MCP server and journaling
@@ -15,6 +16,15 @@ The fast loop calls `kick` once per tick and does not wait for it. A slow MCP re
 can therefore never delay or break a repair, a launch or a guild; if the previous step is still
 running, the tick is skipped. The latest summary is stored under the `durable_runtime` key for the
 dashboard and the local MCP server.
+
+Self-improvement (ENABLE_SELF_IMPROVE): every DURABLE_IMPROVE_EVERY ticks the runtime looks in the
+supervisor's own database for a loss no post-mortem has covered. If there is one, it learns warning
+thresholds from the calm period before it, replays each against the recording, scopes those that
+pass to the node where the loss happened, replays them again, and appends the survivors to the
+`adopted_postmortem_rules` key that the guardrail check already reads. A published rule is marked
+critical without quarantine: while it fires, that one node is blocked for new expansion and nothing
+else is frozen. At most MAX_AUTO_RULES are kept and each expires after AUTO_RULE_TTL_TICKS. No model
+call is made on this path; it is deterministic and costs nothing.
 
 Spending stays off until a guild posts bids instead of dispatching by itself; see docs/DURABLE_SWARM.md.
 """
@@ -33,6 +43,53 @@ from .workflows import REGISTRY
 
 log = logging.getLogger("spacerace.durable")
 
+RULES_KEY = "adopted_postmortem_rules"      # read by fast_loop._evaluate_postmortem_guardrails
+MAX_AUTO_RULES = 6
+AUTO_RULE_TTL_TICKS = 1500
+
+
+def learn_from_new_loss(db_path: str) -> List[Dict[str, Any]]:
+    """Runs in a worker thread with its own connection. Returns guardrail rules ready to publish."""
+    from ..advisors import learner, postmortem
+    from ..history.store import HistoryStore
+
+    store = HistoryStore(db_path)
+    try:
+        out = learner.investigate_new_loss(store, ask=None, adopt_passing=True)
+        if out["incident"] is None:
+            return []
+        nodes = [str(a["node_id"]) for a in out["losses"]]
+        node = max(set(nodes), key=nodes.count)
+        (first, last), calm = out["window"], out["calm_from_tick"]
+        published = []
+        for r in out["rules"]:
+            if not r["adopted"]:
+                continue
+            scoped = {"kind": r["kind"], "threshold": r["threshold"], "node_id": node, "pattern": r["pattern"],
+                      "title": f"{r['title']} at {node}", "why": r["why"], "action": r["action"]}
+            bt = postmortem.backtest_rule(store, scoped, first, last, calm_from_tick=calm)
+            if bt["passes_gate"]:
+                published.append(dict(scoped, id=f"auto-{out['postmortem_id']}-{r['id']}", severity="critical",
+                                      quarantine_expansion=False, throttle_duty=False, auto=True,
+                                      learned_tick=int(last), lead_ticks=bt["lead_ticks"]))
+        return published
+    finally:
+        store.close()
+
+
+def merge_auto_rules(existing: Any, new: List[Dict[str, Any]], tick: int) -> List[Dict[str, Any]]:
+    """Keep rules a person put there, drop expired automatic ones, add new ones (one per signal), cap the count."""
+    rules = [r for r in (existing if isinstance(existing, list) else []) if isinstance(r, dict)]
+    manual = [r for r in rules if not r.get("auto")]
+    auto = [r for r in rules if r.get("auto") and tick - int(r.get("learned_tick", tick)) < AUTO_RULE_TTL_TICKS]
+    signal = lambda r: (r.get("kind"), r.get("node_id") or "", r.get("pattern") or "")  # noqa: E731
+    have = {signal(r) for r in manual + auto}
+    for r in new:
+        if signal(r) not in have:
+            auto.append(r)
+            have.add(signal(r))
+    return manual + auto[-MAX_AUTO_RULES:]
+
 
 def _flag(name: str) -> bool:
     return os.environ.get(name, "false").strip().lower() in ("1", "true", "yes", "on")
@@ -40,11 +97,14 @@ def _flag(name: str) -> bool:
 
 class DurableRuntime:
     def __init__(self, config: Any, db: Any, client: Any, *, hosted_mcp: Any = None, allow_spend: bool = False,
-                 standings_every: int = 100, sweep_every: int = 250, checkpointer: Any = None) -> None:
+                 standings_every: int = 100, sweep_every: int = 250, checkpointer: Any = None,
+                 self_improve: bool = False, improve_every: int = 50) -> None:
         from ..advisors.explorer import DURABLE_REGISTRY as EXPLORER_REGISTRY
 
         self.config, self.db = config, db
         self.allow_spend = allow_spend
+        self.self_improve, self.improve_every, self._last_improve = self_improve, max(1, improve_every), -10**9
+        self.rules_learned = 0
         self.standings_every, self.sweep_every = max(1, standings_every), max(1, sweep_every)
         self.engine = DurableEngine(db, client)
         for registry in (REGISTRY, MCP_REGISTRY, EXPLORER_REGISTRY):
@@ -66,7 +126,8 @@ class DurableRuntime:
         return cls(config, db, client, allow_spend=_flag("DURABLE_ALLOW_SPEND"),
                    standings_every=int(os.environ.get("DURABLE_STANDINGS_EVERY", "100")),
                    sweep_every=int(os.environ.get("DURABLE_SWEEP_EVERY", "250")),
-                   checkpointer=Checkpointer.from_env(db.conn))
+                   checkpointer=Checkpointer.from_env(db.conn), self_improve=_flag("ENABLE_SELF_IMPROVE"),
+                   improve_every=int(os.environ.get("DURABLE_IMPROVE_EVERY", "50")))
 
     # -- called by the fast loop ------------------------------------------------
     def kick(self, tick: int, telem: Dict[str, Any]) -> bool:
@@ -116,7 +177,17 @@ class DurableRuntime:
         report = await self.engine.tick(tick, telem)
         if self.checkpointer is not None:
             self.checkpointer.maybe_checkpoint(tick)
-        summary = {"tick": tick, "allow_spend": self.allow_spend, "steps": self.steps, "skipped": self.skipped,
+        new_rules: List[Dict[str, Any]] = []
+        if self.self_improve and tick - self._last_improve >= self.improve_every:
+            self._last_improve = tick
+            new_rules = await asyncio.to_thread(learn_from_new_loss, str(self.config.db_path))
+            merged = merge_auto_rules(self.db.kv_get(RULES_KEY, []), new_rules, tick)
+            self.db.kv_set(RULES_KEY, merged)
+            self.rules_learned += len(new_rules)
+            if new_rules:
+                log.warning("self-improve: published %d learned rule(s): %s", len(new_rules), [r["id"] for r in new_rules])
+        summary = {"tick": tick, "allow_spend": self.allow_spend, "self_improve": self.self_improve,
+                   "rules_learned": self.rules_learned, "new_rules": [r["id"] for r in new_rules], "steps": self.steps, "skipped": self.skipped,
                    "errors": self.errors, "active": [w["workflow_id"] for w in self.engine.active()],
                    "completed": report.completed, "failed": report.failed, "granted": granted,
                    "decisions": summarize(self.allocator.decisions(tick - 50), limit=6)}

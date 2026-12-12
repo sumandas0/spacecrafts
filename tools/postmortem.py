@@ -5,6 +5,7 @@
     tools/postmortem.py run --first-tick 1740 --last-tick 1860          # one Claude call, then replay each rule
     tools/postmortem.py rules [--adopt ID | --retire ID]                # a person decides what becomes a rule
     tools/postmortem.py check                                           # adopted rules vs latest state; exit 1 if any fire
+    tools/postmortem.py auto [--adopt-passing]                          # if a new loss was recorded, investigate it by itself
 
 `run` needs Anthropic credentials (ANTHROPIC_API_KEY in .env, or `ant auth login`) and the `agents` extra.
 """
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ground_segment.advisors import postmortem  # noqa: E402
+from ground_segment.advisors import learner, postmortem, treasurer  # noqa: E402
 from ground_segment.history.store import HistoryStore  # noqa: E402
 
 ENV_FILE = ROOT / ".env"
@@ -135,6 +136,40 @@ def cmd_check(args: argparse.Namespace, store: HistoryStore) -> int:
     return 1 if firing else 0
 
 
+# ---- automatic trigger ---------------------------------------------------------
+
+find_new_incident = learner.find_new_incident
+
+
+def cmd_auto(args: argparse.Namespace, store: HistoryStore, client: Any = None) -> int:
+    """Investigate a new loss without a person: one Claude call if the budget allows, plus thresholds
+    learned from the recording itself, each replayed. With --adopt-passing, rules that pass the replay
+    are adopted in this advisory database."""
+    def ask(evidence: Dict[str, Any]) -> Dict[str, Any]:
+        return postmortem.ask_model(evidence, client=client, model=args.model)
+
+    out = learner.investigate_new_loss(store, ask=ask, adopt_passing=args.adopt_passing, lookback=args.lookback,
+                                       max_model_calls=args.max_model_calls)
+    if args.json:
+        print(json.dumps(out))
+        return 0
+    if out["incident"] is None:
+        print("no new loss since the last post-mortem")
+        return 0
+    first, last = out["window"]
+    print(f"=== Automatic post-mortem #{out['postmortem_id']}: {len(out['losses'])} new loss(es), ticks {first}-{last} "
+          f"(model: {out['model']}) ===")
+    if out["model_error"]:
+        print(f"model not used: {out['model_error']}")
+    if out["summary"]:
+        print(out["summary"])
+    for r in out["rules"]:
+        state = "ADOPTED" if r["adopted"] else ("passed, not adopted: " + r["skipped"] if r["skipped"] else
+                                                ("passed, proposed" if r["passes_gate"] else "failed its replay"))
+        print(f"  #{r['id']} [{r['origin']}] {r['title']} -> {state}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Learn rules from a recorded loss (advisory; history database only)")
     p.add_argument("--db", default=str(ROOT / "history.db"))
@@ -158,6 +193,12 @@ def build_parser() -> argparse.ArgumentParser:
     ru.set_defaults(fn=cmd_rules)
     ch = sub.add_parser("check", help="Evaluate adopted rules against the latest recorded state")
     ch.set_defaults(fn=cmd_check)
+    au = sub.add_parser("auto", help="If a new loss was recorded, investigate it without a person")
+    au.add_argument("--adopt-passing", action="store_true", help="Adopt rules that pass the replay (advisory database only)")
+    au.add_argument("--max-model-calls", type=int, default=4, help="Automatic Claude calls allowed in total; after that, recording-only")
+    au.add_argument("--lookback", type=int, default=400, help="Ticks back to look for a loss")
+    au.add_argument("--model", default=postmortem.DEFAULT_MODEL)
+    au.set_defaults(fn=cmd_auto)
     return p
 
 

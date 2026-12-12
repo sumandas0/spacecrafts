@@ -507,3 +507,10 @@
 - **Locks:** `SHARED_CORE`, `GIT_OPS` (both released)
 - **Details:** With the flag off `DurableRuntime.from_env` returns `None` and the loop is unchanged; full suite 145 passed offline. One live smoke test used a throwaway database, a client that cannot send, and free hosted-MCP reads only. `deploy_azure.sh` and `config.py` untouched.
 - **Status:** `RELEASED`
+
+### [2026-12-12 14:04] `claude-advisory` — `DONE`
+- **Task:** Closed the self-improvement loop, on the PR #14 branch. (1) `tools/postmortem.py auto`: a new recorded loss is investigated without a person (one Claude call within a budget, plus thresholds learned from the recording), every rule replayed, passing rules adopted in the advisory database; scheduled in `tools/swarm.py`. (2) `ENABLE_SELF_IMPROVE` (default off) in the durable runtime: the supervisor learns node-scoped rules from a new loss in its own database and appends them to `adopted_postmortem_rules`. Not deployed.
+- **Files:** `ground_segment/advisors/learner.py`, `tools/postmortem.py`, `tools/swarm.py`, `ground_segment/durable/runtime.py`, `tests/test_postmortem.py`, `tests/test_durable_runtime.py`, `docs/DURABLE_SWARM.md`, `README.md`; all released. No further edit to `fast_loop.py` or `supervisor.py`.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 148 passed offline. With no flag set the supervisor is unchanged.
+- **Status:** `RELEASED`
