@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__spacerace__submit_actions"
+    ],
+    "ask": [
+      "mcp__spacerace__run_flight_qualification",
+      "mcp__spacerace__run_autonomy_qualification",
+      "mcp__spacerace__get_company_telemetry",
+      "mcp__spacerace__poll_company_stream"
+    ],
+    "allow": [
+      "mcp__spacerace__read_docs",
+      "mcp__spacerace__get_catalog",
+      "mcp__spacerace__get_event_info",
+      "mcp__spacerace__get_leaderboard",
+      "mcp__spacerace__get_orderbook",
+      "mcp__spacerace__get_p2p_market",
+      "mcp__spacerace__get_rfps",
+      "mcp__spacerace__get_flight_computer_spec",
+      "mcp__spacerace__get_company_whoami",
+      "mcp__local-swarm"
+    ]
+  },
+  "enabledMcpjsonServers": ["spacerace", "local-swarm"]
+}
