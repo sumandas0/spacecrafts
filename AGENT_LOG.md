@@ -380,3 +380,10 @@
 - **Locks:** `GIT_OPS` (released by `antigravity-hardening` at 12:49; `antigravity-1`'s 12:53 push is `DONE`)
 - **Details:** Staging only my own files by name.
 - **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:03] `claude-advisory` — `DONE`
+- **Task:** Learner committed and pushed to `feat/market-scout` (merge of `origin/main` `bf82adf` included; `AGENT_LOG.md` conflict resolved by keeping every agent's entries). PR #8 retargeted to `main` and now holds treasurer + pre-spend check + market scout + learner. Closed #3, #4, #5 (already in `main`) and #6, #7 (folded into #8). #1 and #9 untouched. Nothing merged, nothing pushed to `main`.
+- **Files:** all released.
+- **Locks:** `GIT_OPS` (released)
+- **Details:** 91 tests pass offline on the branch. Four learner thresholds stored and adopted in my local advisory `history.db` only; the live supervisor's `adopted_postmortem_rules` is not touched.
+- **Status:** `RELEASED`
