@@ -4,10 +4,9 @@ Draft of the optional architecture notes for the tournament submission (limit 2,
 
 To check before submitting:
 
-- The "durable workflow state machines" sentence describes the supervisor as documented in this repo. Confirm it matches what runs on Azure.
-- Durable Intelligence is used through the game's hosted MCP server, as set up in PR #9 (`.claude/settings.json`, `.mcp.json.example`, `swarm_mcp.py`). That sentence is only true on the default branch once #9 is merged.
+- The "durable workflow state machines" sentence describes the supervisor as documented in this repo, plus the opt-in engine under `ground_segment/durable/`, which is not wired into the supervisor yet. Confirm the wording matches what runs on Azure.
 - "They now run in the live supervisor" refers to the post-mortem guardrails wired into `fast_loop.py`.
-- The treasurer, market scout and learner are in PR #8 until it is merged.
+- Durable Intelligence is used through the game's hosted MCP server (`.claude/settings.json`, `.mcp.json.example`, `swarm_mcp.py`, `ground_segment/durable/hosted_mcp.py`).
 
 ## Notes
 
