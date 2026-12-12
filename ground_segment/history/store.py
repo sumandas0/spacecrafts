@@ -96,6 +96,15 @@ CREATE TABLE IF NOT EXISTS rules (
     backtest_json  TEXT    NOT NULL DEFAULT '{}',
     status         TEXT    NOT NULL DEFAULT 'proposed'
 );
+CREATE TABLE IF NOT EXISTS spend_checks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    tick           INTEGER NOT NULL,
+    usd            REAL    NOT NULL,
+    destination    TEXT    NOT NULL DEFAULT '',
+    purpose        TEXT    NOT NULL,
+    approved       INTEGER NOT NULL,
+    decision_json  TEXT    NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_forecasts_open ON forecasts (due_tick) WHERE actual IS NULL;
 """
 
@@ -274,3 +283,17 @@ class HistoryStore:
     def latest_postmortem(self) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM postmortems ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row, report=json.loads(row["report_json"])) if row else None
+
+    # ---- pre-spend checks ---------------------------------------------
+    def log_spend_check(self, decision: Dict[str, Any]) -> int:
+        """Keep every answer the treasurer gave, so a purchase made against a refusal can be found later."""
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO spend_checks (tick, usd, destination, purpose, approved, decision_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (int(decision.get("tick", 0)), float(decision.get("usd", 0.0)), decision.get("destination") or "",
+                 decision.get("purpose") or "", int(bool(decision.get("approved"))), json.dumps(decision)))
+        return int(cur.lastrowid)
+
+    def spend_checks(self, limit: int = 20) -> List[Dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM spend_checks ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r, decision=json.loads(r["decision_json"])) for r in rows]

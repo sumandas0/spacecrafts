@@ -4,6 +4,8 @@
     tools/treasury.py report                 # ledger, burn, spend by destination, loss costs, risk register, warnings
     tools/treasury.py watch                  # money warnings + adopted post-mortem rules; exit 0 ok / 1 warning / 2 critical
     tools/treasury.py watch --interval 30    # keep checking
+    tools/treasury.py approve --usd 560000 --destination geo_ring --gain-per-tick 1100
+                                             # ask before buying; exit 0 approved / 1 refused, reasons printed
 
 Set SPACERACE_COMPANY_ID (or pass --company-id) so it can find our leaderboard row.
 """
@@ -130,6 +132,25 @@ def cmd_watch(args: argparse.Namespace, store: HistoryStore) -> int:
     return code
 
 
+def cmd_approve(args: argparse.Namespace, store: HistoryStore) -> int:
+    d = treasurer.approve_spend(store, args.usd, args.destination, args.purpose, args.proven, args.gain_per_tick,
+                                args.cargo_t, args.company_id)
+    d["check_id"] = store.log_spend_check(d)
+    if args.json:
+        print(json.dumps(d))
+    else:
+        where = f" to {d['destination']}" if d["destination"] else ""
+        print(f"{'APPROVED' if d['approved'] else 'REFUSED'} (check #{d['check_id']}, tick {d['tick']}): "
+              f"${d['usd']:,.0f} {d['purpose']} purchase{where}")
+        for r in d["refusals"]:
+            print(f"  no:      {r}")
+        for c in d["cautions"]:
+            print(f"  caution: {c}")
+        if "cash_after_usd" in d:
+            print(f"  cash ${d['cash_usd']:,.0f} -> ${d['cash_after_usd']:,.0f} (fortress ${d['fortress_usd']:,.0f})")
+    return 0 if d["approved"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Money ledger, risk costs and warnings (advisory; history database only)")
     p.add_argument("--db", default=str(ROOT / "history.db"))
@@ -145,6 +166,14 @@ def build_parser() -> argparse.ArgumentParser:
     wa = sub.add_parser("watch", help="Money warnings plus adopted post-mortem rules")
     wa.add_argument("--interval", type=float, default=0.0, help="Repeat every N seconds (0 = once)")
     wa.set_defaults(fn=cmd_watch)
+    ap = sub.add_parser("approve", help="Ask before a purchase: exit 0 approved, 1 refused")
+    ap.add_argument("--usd", type=float, required=True, help="Total cost of the purchase or flight")
+    ap.add_argument("--destination", default="", help="Node the spend is for (checks losses and adopted rules there)")
+    ap.add_argument("--purpose", choices=["growth", "repair"], default="growth")
+    ap.add_argument("--proven", action="store_true", help="This exact kind of bet has already worked once")
+    ap.add_argument("--gain-per-tick", type=float, help="Expected extra income per tick (growth purchases)")
+    ap.add_argument("--cargo-t", type=float, help="Tonnes carried, to flag part-empty launches")
+    ap.set_defaults(fn=cmd_approve)
     return p
 
 

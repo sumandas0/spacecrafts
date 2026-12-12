@@ -8,6 +8,7 @@ Advisory only, history database only. Everything is rebuilt from recorded packet
   asset_writeoffs value destroyed between leaderboard samples, set against the alerts in that span
   risk_register   expected cost per tick of each standing risk (loss, wear, debt, leaks)
   alerts          the checks a person or the watchdog should see before the next purchase
+  approve_spend   the question to ask before a purchase: amount and destination in, yes or no with reasons out
 
 Spend is read from action receipts, so it is only as complete as the receipts are. The `unexplained`
 line in the ledger is the honest remainder: cash that moved with no receipt we know how to read.
@@ -419,3 +420,74 @@ def alerts(store: HistoryStore, limits: Limits = Limits(), company_id: str = "")
                 f"{d['n']} repairs at {node} blocked in 16 ticks by {material}: {d['have']:.2f} t on hand, {d['need']:.2f} t needed per repair",
                 f"send {material} to {node} now; every other part already there is idle until it arrives")
     return sorted(out, key=lambda a: (a["severity"] != "critical", a["code"]))
+
+
+# ---- the pre-spend check ---------------------------------------------------------
+
+MIN_FULL_LOAD_T = 25.0          # below this a launch is mostly paying to move the rocket
+MATCH_TICKS = 10_080
+
+
+def approve_spend(store: HistoryStore, usd: float, destination: str = "", purpose: str = "growth", proven: bool = False,
+                  gain_usd_per_tick: Optional[float] = None, cargo_t: Optional[float] = None, company_id: str = "",
+                  match_ticks: int = MATCH_TICKS, window_ticks: int = 500) -> Dict[str, Any]:
+    """Should this purchase go ahead? Returns {"approved", "refusals", "cautions", ...}.
+
+    purpose "repair" keeps earning assets alive and is held to fewer tests than "growth": it may go
+    ahead while money warnings are critical, but never where it would take cash under half the
+    fortress, and never into a node that has already been lost.
+    Any refusal blocks the purchase. Cautions do not; they are for the person reading.
+    """
+    if purpose not in ("growth", "repair"):
+        raise ValueError("purpose must be 'growth' or 'repair'")
+    _, last, n = store.tick_range()
+    b = burn(store, 100) if n else None
+    refusals: List[str] = []
+    cautions: List[str] = []
+    if b is None or usd <= 0:
+        return {"approved": False, "refusals": ["no recorded cash position to check against" if b is None else "amount must be positive"],
+                "cautions": [], "tick": last, "usd": usd, "destination": destination, "purpose": purpose}
+    after = b.cash_usd - usd
+    floor = b.fortress_usd if purpose == "growth" else 0.5 * b.fortress_usd
+    if after < floor:
+        refusals.append(f"leaves cash at ${after:,.0f}, under the ${floor:,.0f} floor for a {purpose} purchase")
+    if purpose == "growth":
+        cap = portfolio.Treasury(b.cash_usd).unproven_cap_usd
+        if not proven and usd > cap:
+            refusals.append(f"${usd:,.0f} is over the ${cap:,.0f} cap (15% of cash) for something not yet proven")
+        recent = ledger(store, last - 16, last)
+        spent = recent.total_spend_usd if recent else 0.0
+        if not proven and usd <= cap and spent + usd > 2 * cap:
+            refusals.append(f"with ${spent:,.0f} already spent in the last 16 ticks this takes the total over 30% of cash")
+        for a in alerts(store, company_id=company_id):
+            if a["severity"] == "critical":
+                refusals.append(f"money warning is critical: {a['message']}")
+        ticks_left = max(0, int(match_ticks) - last)
+        if gain_usd_per_tick is None:
+            cautions.append("no expected gain per tick given, so payback was not checked")
+        elif gain_usd_per_tick <= 0 or usd / gain_usd_per_tick > ticks_left / 3.0:
+            payback = f"{usd / gain_usd_per_tick:,.0f} ticks" if gain_usd_per_tick > 0 else "never"
+            refusals.append(f"payback is {payback}; the limit is a third of the {ticks_left} ticks left")
+    if destination:
+        pulses = _pulses(store, last - int(window_ticks), last)
+        here = [a for a in postmortem._off_earth(pulses[-1]["data"], destination)] if pulses else []
+        gone = sum(1 for a in postmortem.find_losses(pulses) if a["node_id"] == destination)
+        if gone and not here:
+            refusals.append(f"{destination} is a lost node: {gone} assemblies lost there in the last {window_ticks} ticks and none left")
+        elif gone > len(here):
+            cautions.append(f"{destination} has lost {gone} assemblies in the last {window_ticks} ticks against {len(here)} alive")
+        if pulses:
+            state = postmortem.state_at(store, pulses[-1])
+            for r in store.rules("adopted"):
+                if r["node_id"] not in ("", destination):
+                    continue
+                hit, value = postmortem.fires(dict(r, node_id=destination), state)
+                if hit and purpose == "growth":
+                    refusals.append(f"rule #{r['id']} is firing at {destination}: {r['title']} (now {value:g})")
+                elif hit:
+                    cautions.append(f"rule #{r['id']} is firing at {destination}: {r['title']} (now {value:g})")
+    if cargo_t is not None and cargo_t < MIN_FULL_LOAD_T:
+        cautions.append(f"{cargo_t:g} t is a part-empty launch (${usd / max(cargo_t, 0.01):,.0f} per tonne); batch it with other cargo if it can wait")
+    return {"approved": not refusals, "refusals": refusals, "cautions": cautions, "tick": last, "usd": float(usd),
+            "destination": destination, "purpose": purpose, "proven": bool(proven), "cash_usd": b.cash_usd,
+            "cash_after_usd": after, "fortress_usd": b.fortress_usd}

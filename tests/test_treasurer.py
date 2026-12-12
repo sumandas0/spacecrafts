@@ -159,3 +159,71 @@ def test_treasury_cli_report_and_watch(store: HistoryStore, tmp_path: Path, caps
     assert cli.main(["--db", db, "--json", "watch"]) == 2
     seen = json.loads(capsys.readouterr().out)
     assert seen["tick"] == 1200 and seen["rules"][0]["title"] == "health" and seen["alerts"]
+
+
+# ---- pre-spend check -------------------------------------------------------
+
+def _calm(store: HistoryStore, cash: float = 3_000_000.0) -> None:
+    """120 quiet ticks: one healthy station at leo_return, steady income, no debt, nothing bought."""
+    for i, tick in enumerate(range(2000, 2121)):
+        store.db.persist_packet(3, {"seq": i + 1, "tick": tick, "kind": "telemetry_pulse", "data": {
+            "tick": tick, "cash": cash, "credit_debt": 0.0, "beamed_power_revenue_usd": 4_000.0 * i,
+            "orbital_compute_revenue_usd": 0.0,
+            "assemblies": [{"assembly_id": "asm-1", "node_id": "leo_return", "health": 0.7, "bus_temp_k": 300.0}]}})
+
+
+def test_pre_spend_check_refuses_with_reasons(tmp_path: Path, store: HistoryStore) -> None:
+    calm = HistoryStore(str(tmp_path / "calm.db"))
+    _calm(calm)
+    try:
+        ok = tr.approve_spend(calm, 400_000.0, "geo_ring", gain_usd_per_tick=1_000.0, cargo_t=30.0)
+        assert ok["approved"] and ok["refusals"] == [] and ok["cautions"] == [] and ok["cash_after_usd"] == 2_600_000.0
+        over_cap = tr.approve_spend(calm, 500_000.0, "geo_ring", gain_usd_per_tick=1_000.0)
+        assert not over_cap["approved"] and "over the $450,000 cap" in over_cap["refusals"][0] and len(over_cap["refusals"]) == 1
+        assert tr.approve_spend(calm, 500_000.0, "geo_ring", proven=True, gain_usd_per_tick=1_000.0)["approved"]
+        deep = tr.approve_spend(calm, 2_100_000.0, proven=True, gain_usd_per_tick=5_000.0)
+        assert ["under the $1,000,000 floor" in r for r in deep["refusals"]] == [True]
+        slow = tr.approve_spend(calm, 400_000.0, gain_usd_per_tick=100.0)      # 4,000 ticks to pay back, 7,960 left
+        assert "payback is 4,000 ticks" in slow["refusals"][0]
+        unknown = tr.approve_spend(calm, 100_000.0, cargo_t=2.0)
+        assert unknown["approved"] and len(unknown["cautions"]) == 2 and "part-empty launch ($50,000 per tonne)" in unknown["cautions"][1]
+        # An adopted rule firing at the destination blocks growth there but only cautions a repair.
+        rid = calm.add_rule(calm.add_postmortem(2120, 2000, 2120, "t", {}),
+                            {"kind": "min_health", "threshold": 0.8, "title": "health low", "action": "repair"}, {"passes_gate": True})
+        calm.set_rule_status(rid, "adopted")
+        grow = tr.approve_spend(calm, 100_000.0, "leo_return", gain_usd_per_tick=1_000.0)
+        assert grow["refusals"] == [f"rule #{rid} is firing at leo_return: health low (now 0.7)"]
+        fix = tr.approve_spend(calm, 100_000.0, "leo_return", purpose="repair")
+        assert fix["approved"] and fix["cautions"] == grow["refusals"]
+        assert tr.approve_spend(calm, 100_000.0, "geo_ring", gain_usd_per_tick=1_000.0)["approved"]   # rule has nothing to measure there
+        assert not tr.approve_spend(calm, 0.0)["approved"]
+        with pytest.raises(ValueError):
+            tr.approve_spend(calm, 1.0, purpose="fun")
+    finally:
+        calm.close()
+    # The loss story: both stations at leo_freeflyer are gone and debt is 2x NEV.
+    lost = tr.approve_spend(store, 100_000.0, "leo_freeflyer", gain_usd_per_tick=1_000.0, company_id=US)
+    assert any("leo_freeflyer is a lost node: 2 assemblies lost" in r for r in lost["refusals"])
+    assert any("money warning is critical: debt" in r for r in lost["refusals"])
+    rescue = tr.approve_spend(store, 100_000.0, "leo_freeflyer", purpose="repair", company_id=US)
+    assert rescue["refusals"] == ["leo_freeflyer is a lost node: 2 assemblies lost there in the last 500 ticks and none left"]
+    assert tr.approve_spend(store, 100_000.0, "leo_return", purpose="repair", company_id=US)["approved"]   # debt does not block a repair
+    # A repair may dip under the fortress but not under half of it: 1.5M - 1.1M leaves 400k.
+    deep_repair = tr.approve_spend(store, 1_100_000.0, "leo_return", purpose="repair", company_id=US)
+    assert deep_repair["refusals"] == ["leaves cash at $400,000, under the $500,000 floor for a repair purchase"]
+
+
+def test_approve_cli_logs_every_answer(tmp_path: Path, capsys: Any, monkeypatch: Any) -> None:
+    monkeypatch.setattr(cli, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.delenv("SPACERACE_COMPANY_ID", raising=False)
+    db = str(tmp_path / "calm.db")
+    s = HistoryStore(db)
+    _calm(s)
+    assert cli.main(["--db", db, "approve", "--usd", "400000", "--destination", "geo_ring", "--gain-per-tick", "1000"]) == 0
+    assert "APPROVED (check #1, tick 2120): $400,000 growth purchase to geo_ring" in capsys.readouterr().out
+    assert cli.main(["--db", db, "--json", "approve", "--usd", "2500000"]) == 1
+    d = json.loads(capsys.readouterr().out)
+    assert d["check_id"] == 2 and not d["approved"] and len(d["refusals"]) == 2
+    log = s.spend_checks()
+    s.close()
+    assert [(c["id"], c["approved"], c["usd"], c["destination"]) for c in log] == [(2, 0, 2_500_000.0, ""), (1, 1, 400_000.0, "geo_ring")]
