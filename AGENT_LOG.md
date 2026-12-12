@@ -415,3 +415,24 @@
 - **Locks:** `GIT_OPS` (held for one push; released)
 - **Details:** Nothing pushed to `main`.
 - **Status:** `RELEASED`
+
+### [2026-12-12 12:41] `claude-malithi` — `CLAIM`
+- **Task:** Ground-segment ingestor DSN/TLS fixes + transfer planner + Durable-MCP swarm wiring, as one PR for sumandas0 to review (branch `feat/ground-segment-swarm`, no merge).
+- **Files:** `ground_segment/ingestor.py`, `ground_segment/db.py`, `ground_segment/trajectory.py` (new), `ground_segment/swarm_mcp.py` (new), `.mcp.json` (new), `.claude/settings.json` (new), `.claude/agents/*.md`, `AGENTS.md`, `pyproject.toml`, `tests/test_trajectory.py` (new), `tests/test_swarm_mcp.py` (new), `tests/test_ground_segment_e2e.py`, `AGENT_LOG.md`
+- **Locks:** `GIT_OPS` (branch only, no push to main)
+- **Details:** Not touching `local_mcp.py` (active claim by `antigravity-hardening`); the new `swarm_mcp.py` imports from it. No live actions, no HITL, no deploy.
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 12:47] `claude-malithi` — `RUN`
+- **Task:** Verify ground-segment fixes + Durable-MCP swarm wiring.
+- **Files:** none
+- **Locks:** none
+- **Details:** `pytest` 61/61 PASS; `launch_day.py step0 --seeds 10` GO (100% all phases); live DRY_RUN ingest 25 s: 42 packets, epoch 8 adopted, `dsn_poll_ledger` = 0 (no paid pulls); `local-swarm` MCP lists tools over stdio and returns live overview/economics/plan_transfer; Durable `spacerace` MCP `get_event_info` OK. Log: `agent_logs/20261212-124421_claude-malithi_verify.log`. Server note: `retention_window_ticks` is now 32 and `tick_ms` 2500.
+- **Status:** `DONE`
+
+### [2026-12-12 12:48] `claude-malithi` — `DONE`
+- **Task:** Ground-segment fixes + transfer planner + Durable-MCP swarm, PR to `main` for sumandas0 review (not merged).
+- **Files:** `ground_segment/ingestor.py`, `ground_segment/db.py`, `ground_segment/trajectory.py`, `ground_segment/swarm_mcp.py`, `.mcp.json`, `.claude/settings.json`, `.claude/agents/*.md`, `AGENTS.md`, `pyproject.toml`, `uv.lock`, `tests/test_trajectory.py`, `tests/test_swarm_mcp.py`, `tests/test_ground_segment_e2e.py`, `AGENT_LOG.md`
+- **Locks:** `GIT_OPS` (released after push)
+- **Details:** Branch `feat/ground-segment-swarm` only; `local_mcp.py` untouched (claimed by `antigravity-hardening`). No live actions, HITL or deploys.
+- **Status:** `RELEASED`

@@ -4,9 +4,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ssl
 from typing import Optional
 
+import certifi
 import websockets
+
+# websockets uses Python's default CA store, which is empty on uv/python.org builds;
+# httpx already uses certifi, so match it for wss://.
+_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
 from .client import DsnGuardBlockedError, SpaceRaceClient
 from .config import GroundConfig
@@ -50,7 +56,8 @@ class StreamIngestor:
                 ws_endpoint = f"{self.config.ws_url}/ws/company/stream?ticket={ticket}&after_seq={last_seq}"
                 log.info("Connecting WS stream (epoch=%d, after_seq=%d)", epoch, last_seq)
 
-                async with websockets.connect(ws_endpoint, ping_interval=20, ping_timeout=20) as ws:
+                ssl_arg = _SSL_CTX if ws_endpoint.startswith("wss://") else None
+                async with websockets.connect(ws_endpoint, ping_interval=20, ping_timeout=20, ssl=ssl_arg) as ws:
                     self.connected = True
                     backoff = 0.5
 
@@ -66,7 +73,14 @@ class StreamIngestor:
                             srv_tick = int(msg.get("current_tick", 0))
                             evicted = msg.get("buffer_evicted_before_seq")
 
-                            if srv_epoch != epoch or srv_latest < last_seq:
+                            if not self.db.has_cursor():
+                                # First boot of a fresh DB: adopt the server epoch and replay the
+                                # retained ring from after_seq=0. No paid cold snapshot here — the
+                                # local DSN ledger cannot see pulls made by MCP or teammates.
+                                log.info("First boot: adopting stream_epoch=%d (latest_seq=%d)", srv_epoch, srv_latest)
+                                epoch = srv_epoch
+                                self.db.set_cursor(epoch, last_seq, srv_tick)
+                            elif srv_epoch != epoch or srv_latest < last_seq:
                                 log.warning(
                                     "Stream epoch reset detected (%d->%d, latest=%d < %d); resyncing",
                                     epoch, srv_epoch, srv_latest, last_seq,
@@ -74,7 +88,10 @@ class StreamIngestor:
                                 epoch, last_seq = srv_epoch, 0
                                 self.db.set_cursor(epoch, 0, srv_tick)
                                 try:
-                                    snap = await self.client.cold_state_snapshot(srv_tick, compact=False)
+                                    if self.config.dry_run:
+                                        raise DsnGuardBlockedError("dry_run: cold snapshots disabled")
+                                    # Compact pull (2 free / 16t) instead of full (1 free / 32t, $2.5k-$25k after)
+                                    snap = await self.client.cold_state_snapshot(srv_tick, compact=True)
                                     self.db.kv_set("last_cold_state", snap)
                                 except DsnGuardBlockedError as exc:
                                     log.warning("Skipped cold resync due to DSN guard: %s", exc)
@@ -85,12 +102,13 @@ class StreamIngestor:
                             elif evicted is not None and int(evicted) > last_seq:
                                 self.dropped_gaps += 1
                                 log.warning("Server evicted packets before seq=%s (cursor=%d)", evicted, last_seq)
-                                try:
-                                    snap = await self.client.cold_state_snapshot(srv_tick, compact=True)
-                                    self.db.kv_set("last_cold_state", snap)
-                                    self.db.ingest_cold_impacts(snap.get("recent_impacts", []))
-                                except DsnGuardBlockedError:
-                                    pass
+                                if not self.config.dry_run:
+                                    try:
+                                        snap = await self.client.cold_state_snapshot(srv_tick, compact=True)
+                                        self.db.kv_set("last_cold_state", snap)
+                                        self.db.ingest_cold_impacts(snap.get("recent_impacts", []))
+                                    except DsnGuardBlockedError:
+                                        pass
                         elif kind == "stream_lagged":
                             log.warning("Received stream_lagged (skipped=%s); backfilling HTTP", msg.get("skipped"))
                             last_seq = await self.backfill_http(epoch, last_seq)
@@ -104,6 +122,17 @@ class StreamIngestor:
                 if self._stop.is_set():
                     break
                 log.warning("WS disconnected (%s); reconnecting in %.1fs", exc, backoff)
+                # Keep the DB lossless while the socket is down: drain the 16-tick ring over HTTP ($0).
+                try:
+                    if self.db.has_cursor():
+                        last_seq = await self.backfill_http(epoch, last_seq)
+                    else:
+                        page = await self.client.stream_page(after_seq=0, limit=1)
+                        epoch = int(page.get("stream_epoch", epoch))
+                        self.db.set_cursor(epoch, 0, int(page.get("current_tick", 0)))
+                        last_seq = await self.backfill_http(epoch, 0)
+                except Exception as bf_exc:  # noqa: BLE001 - fallback is best-effort
+                    log.warning("HTTP backfill fallback failed: %s", bf_exc)
                 await asyncio.sleep(backoff)
                 backoff = min(5.0, backoff * 2.0)
 
