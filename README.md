@@ -35,6 +35,11 @@ uv run --no-sync python tools/advise.py --db history.db power-sats
 uv run --no-sync python tools/advise.py --db history.db bets      # frontier scan + sized, ranked proposal queue (advisory)
 uv run --no-sync python tools/advise.py --db history.db queue --accept power-sats:geo_ring
 
+# 5e. Post-mortem: learn threshold rules from a recorded loss (one Claude call; needs the `agents` extra and ANTHROPIC_API_KEY)
+uv run --no-sync python tools/postmortem.py run --first-tick 1740 --last-tick 1860 --calm-from-tick 1613
+uv run --no-sync python tools/postmortem.py rules --adopt 1     # a person decides; rules that failed their replay need --force
+uv run --no-sync python tools/postmortem.py check               # exit 1 if an adopted rule fires on the latest recorded tick
+
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 

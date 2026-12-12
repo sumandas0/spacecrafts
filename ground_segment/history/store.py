@@ -7,6 +7,7 @@
   node_risk_history     catalog debris and collision risk per node over time
   snapshots             any /v1/company/telemetry or /state body someone already pulled
   forecasts             predictions with a due tick, scored against what actually happened
+  postmortems, rules    what a loss taught us: the report, and threshold rules with their replay results
   proposals             the advisory queue: ranked bets waiting for a human or the supervisor's owner to decide
 
 Keep this in its own file (default `history.db`), never the live supervisor's database.
@@ -73,6 +74,27 @@ CREATE TABLE IF NOT EXISTS proposals (
     cost_usd        REAL,
     status          TEXT    NOT NULL DEFAULT 'open',
     details_json    TEXT    NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS postmortems (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    made_tick    INTEGER NOT NULL,
+    first_tick   INTEGER NOT NULL,
+    last_tick    INTEGER NOT NULL,
+    model        TEXT    NOT NULL,
+    report_json  TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rules (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    postmortem_id  INTEGER NOT NULL,
+    kind           TEXT    NOT NULL,
+    threshold      REAL    NOT NULL,
+    node_id        TEXT    NOT NULL DEFAULT '',
+    pattern        TEXT    NOT NULL DEFAULT '',
+    title          TEXT    NOT NULL,
+    why            TEXT    NOT NULL DEFAULT '',
+    action         TEXT    NOT NULL DEFAULT '',
+    backtest_json  TEXT    NOT NULL DEFAULT '{}',
+    status         TEXT    NOT NULL DEFAULT 'proposed'
 );
 CREATE INDEX IF NOT EXISTS idx_forecasts_open ON forecasts (due_tick) WHERE actual IS NULL;
 """
@@ -217,3 +239,38 @@ class HistoryStore:
             (status, status),
         ).fetchall()
         return [dict(r, details=json.loads(r["details_json"])) for r in rows]
+
+    # ---- post-mortems and rules ---------------------------------------
+    RULE_STATUSES = ("proposed", "adopted", "retired")
+
+    def add_postmortem(self, made_tick: int, first_tick: int, last_tick: int, model: str, report: Dict[str, Any]) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO postmortems (made_tick, first_tick, last_tick, model, report_json) VALUES (?, ?, ?, ?, ?)",
+                (int(made_tick), int(first_tick), int(last_tick), model, json.dumps(_scrub(report))))
+        return int(cur.lastrowid)
+
+    def add_rule(self, postmortem_id: int, rule: Dict[str, Any], backtest: Dict[str, Any]) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO rules (postmortem_id, kind, threshold, node_id, pattern, title, why, action, backtest_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (int(postmortem_id), rule["kind"], float(rule["threshold"]), rule.get("node_id") or "",
+                 rule.get("pattern") or "", rule.get("title") or "", rule.get("why") or "", rule.get("action") or "",
+                 json.dumps(backtest)))
+        return int(cur.lastrowid)
+
+    def set_rule_status(self, rule_id: int, status: str) -> bool:
+        if status not in self.RULE_STATUSES:
+            raise ValueError(f"status must be one of {self.RULE_STATUSES}")
+        with self.conn:
+            return self.conn.execute("UPDATE rules SET status = ? WHERE id = ?", (status, int(rule_id))).rowcount > 0
+
+    def rules(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM rules WHERE (? IS NULL OR status = ?) ORDER BY id", (status, status)).fetchall()
+        return [dict(r, backtest=json.loads(r["backtest_json"])) for r in rows]
+
+    def latest_postmortem(self) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT * FROM postmortems ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row, report=json.loads(row["report_json"])) if row else None
