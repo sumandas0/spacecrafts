@@ -408,3 +408,10 @@
 - **Locks:** `GIT_OPS` (held for the push only; released)
 - **Details:** 82 tests pass offline on the merged branch. Claim and release logged together because the whole operation took about two minutes.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:06] `claude-advisory` — `DONE`
+- **Task:** Updated `SUBMISSION_NOTES.md` on `docs/submission-notes` (PR #11) to name the game's hosted MCP server (PR #9) as the Durable Intelligence integration. Also posted review comments on PR #9 and PR #10 (comments only; no approvals, no merges).
+- **Files:** `SUBMISSION_NOTES.md` on `docs/submission-notes`; all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** Nothing pushed to `main`.
+- **Status:** `RELEASED`
