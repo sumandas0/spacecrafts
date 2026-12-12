@@ -40,6 +40,17 @@ uv run --no-sync python tools/postmortem.py run --first-tick 1740 --last-tick 18
 uv run --no-sync python tools/postmortem.py rules --adopt 1     # a person decides; rules that failed their replay need --force
 uv run --no-sync python tools/postmortem.py check               # exit 1 if an adopted rule fires on the latest recorded tick
 
+# 5f. Treasurer: where the money went, what each risk costs per tick, and warnings (set SPACERACE_COMPANY_ID)
+uv run --no-sync python tools/treasury.py report
+uv run --no-sync python tools/treasury.py watch --interval 30   # money warnings + adopted rules; exit 0 ok / 1 warning / 2 critical
+uv run --no-sync python tools/treasury.py approve --usd 560000 --destination geo_ring --gain-per-tick 1100   # ask before buying; exit 0 yes / 1 no
+
+# 5g. Market scout: contracts we hold, offers to us, parts cheaper in orbit than launched, prices we are undercut on
+uv run --no-sync python tools/market.py scan      # four free GETs, stored; the recorder samples the same feeds
+uv run --no-sync python tools/market.py report    # from the recording only
+uv run --no-sync python tools/learn.py fit        # measure our own numbers; keep only models that beat a simple guess on held-out ticks
+uv run --no-sync python tools/learn.py rules --first-tick 1740 --last-tick 1860 --calm-from-tick 1613   # warning thresholds from a recorded loss (stored as proposals)
+
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 

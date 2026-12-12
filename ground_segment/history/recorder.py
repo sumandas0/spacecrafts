@@ -43,9 +43,12 @@ class ListenOnlyClient(SpaceRaceClient):
 
 
 class PublicFeedSampler:
-    """Every `every_ticks`, store macro prices and the leaderboard; every `slow_factor` samples, node risk."""
+    """Every `every_ticks`, store macro prices and the leaderboard; every `slow_factor` samples, node risk
+    and, with `market_feeds`, the contract, order book, offer and listing feeds (all free GETs)."""
 
-    def __init__(self, client: SpaceRaceClient, store: HistoryStore, every_ticks: int = 10, slow_factor: int = 5) -> None:
+    def __init__(self, client: SpaceRaceClient, store: HistoryStore, every_ticks: int = 10, slow_factor: int = 5,
+                 market_feeds: bool = False) -> None:
+        self.market_feeds = market_feeds
         self.client = client
         self.store = store
         self.every_ticks = max(1, every_ticks)
@@ -63,6 +66,10 @@ class PublicFeedSampler:
         self.store.record_leaderboard(await self.client.leaderboard())
         if self.samples % self.slow_factor == 0:
             self.store.record_node_risk(await self.client.catalog())
+            if self.market_feeds:
+                for kind, fetch in (("rfps", self.client.rfps), ("orderbook", self.client.orderbook),
+                                    ("contracts", self.client.contracts), ("listings", self.client.listings)):
+                    self.store.record_market_feed(kind, tick, await fetch())
         self._last_tick = tick
         self.samples += 1
         return tick
@@ -83,7 +90,7 @@ async def run_recorder(config: GroundConfig, db_path: str, every_ticks: int = 10
     store = HistoryStore(db_path)
     client = ListenOnlyClient(config, store.db)
     ingestor = StreamIngestor(config, store.db, client)
-    sampler = PublicFeedSampler(client, store, every_ticks=every_ticks)
+    sampler = PublicFeedSampler(client, store, every_ticks=every_ticks, market_feeds=True)
     stop = stop or asyncio.Event()
 
     async def watch_stop() -> None:

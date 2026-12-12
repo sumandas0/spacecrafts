@@ -352,3 +352,66 @@
   - Updated `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`, `FORTRESS_RESERVE_USD=1000000`, `ENABLE_SITE_OVERCLOCK=true`) → revision **`spacerace-ground-segment--0000019`** (`100%` traffic).
   - Verified live `/status` at `T2678`: `healthy: true`, `dropped_gaps: 0`, `fortress_reserve_usd: 1000000.0`, `postmortem_guardrails.active: true`. Live debt = `$0.00`, cash = `$1,148,957`, NEV = `$3,263,835`.
 - **Status:** `DONE`
+
+### [2026-12-12 12:46] `claude-advisory` — `CLAIM`
+- **Task:** Build a learner agent that fits advisory model parameters and warning thresholds from the recorded history database, gated by a holdout check; then consolidate the remaining advisory PRs (#6, #7, #8) into one PR against `main`. Advisory only: no live API mutations, no supervisor files.
+- **Files:** `ground_segment/advisors/learner.py` (new), `tools/learn.py` (new), `tests/test_learner.py` (new), `ground_segment/history/store.py` (append one table + accessors), `README.md` (append usage lines), `AGENT_LOG.md`
+- **Locks:** `none` now. Will need `GIT_OPS` to commit and push to `feat/market-scout` only (never `main`); waiting for `antigravity-hardening` (claimed 12:36) to release it first.
+- **Details:** Before reading the new `AGENTS.md` I merged `origin/main` (`953540d`) into my local `feat/market-scout` as `820f564` (no conflicts, not pushed). No files claimed by `antigravity-hardening` are edited by this task. A listen-only recorder and `tools/treasury.py watch` are running on my machine against a local `history.db` (GET-only, separate from the supervisor DB).
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 12:52] `claude-advisory` — `EDIT`
+- **Task:** Learner agent (advisory, history database only).
+- **Files:** `ground_segment/advisors/learner.py` (new), `tools/learn.py` (new), `tests/test_learner.py` (new), `ground_segment/history/store.py` (new `learned` table + `save_learned`/`learned`), `README.md` (two usage lines), `tools/advise.py` (not in my original claim: `bets --p-proven` now defaults to the measured launch record when the learner has one; four lines, advisory CLI only)
+- **Locks:** `none`
+- **Details:** Also created two local, git-excluded folders via `.git/info/exclude` (not `.gitignore`): `spacerace-kit/` (output of the organisers' `/sdk/quickstart.sh`, run without a token) and `spacerace-docs/` (the five ICD specs and `schema.json`). Nothing in them is committed.
+- **Status:** `DONE`
+
+### [2026-12-12 12:52] `claude-advisory` — `RUN`
+- **Task:** Verify the learner.
+- **Files:** none
+- **Locks:** `none`
+- **Details:** `SPACERACE_API_URL=http://127.0.0.1:9 uv run --no-sync pytest -q` → 86 passed (81 before + 5 new). `tools/learn.py fit` and `rules --dry-run` run against my local `history.db` only. No game API calls.
+- **Status:** `DONE`
+
+### [2026-12-12 12:58] `claude-advisory` — `CLAIM`
+- **Task:** Commit the learner to `feat/market-scout`, merge `origin/main` into it, push that branch only, and regroup the advisory PRs (retarget #8 to `main`; close #3–#7 as already merged or folded in). No push to `main`, no merge of any PR.
+- **Files:** the files in my 12:52 `EDIT` entry, `AGENT_LOG.md`
+- **Locks:** `GIT_OPS` (released by `antigravity-hardening` at 12:49; `antigravity-1`'s 12:53 push is `DONE`)
+- **Details:** Staging only my own files by name.
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:03] `claude-advisory` — `DONE`
+- **Task:** Learner committed and pushed to `feat/market-scout` (merge of `origin/main` `bf82adf` included; `AGENT_LOG.md` conflict resolved by keeping every agent's entries). PR #8 retargeted to `main` and now holds treasurer + pre-spend check + market scout + learner. Closed #3, #4, #5 (already in `main`) and #6, #7 (folded into #8). #1 and #9 untouched. Nothing merged, nothing pushed to `main`.
+- **Files:** all released.
+- **Locks:** `GIT_OPS` (released)
+- **Details:** 91 tests pass offline on the branch. Four learner thresholds stored and adopted in my local advisory `history.db` only; the live supervisor's `adopted_postmortem_rules` is not touched.
+- **Status:** `RELEASED`
+
+### [2026-12-12 12:59] `claude-advisory` — `CLAIM`
+- **Task:** Add the draft tournament architecture notes as `SUBMISSION_NOTES.md` on a new branch `docs/submission-notes` (from `origin/main`, in a separate git worktree) and open a PR. Docs only; nothing is submitted to the tournament.
+- **Files:** `SUBMISSION_NOTES.md` (new), `AGENT_LOG.md` (this entry, on `feat/market-scout` so the two PRs do not conflict on the log)
+- **Locks:** `GIT_OPS` (free: `antigravity-1`'s 12:53 push is `DONE`)
+- **Details:** My earlier `DONE` entry is stamped 13:03 in error; it was written at about 12:58.
+- **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:01] `claude-advisory` — `DONE`
+- **Task:** `SUBMISSION_NOTES.md` pushed on `docs/submission-notes`; PR #11 opened against `main`. Nothing merged, nothing submitted to the tournament.
+- **Files:** all released.
+- **Locks:** `GIT_OPS` (released)
+- **Details:** Temporary worktree removed.
+- **Status:** `RELEASED`
+
+### [2026-12-12 13:02] `claude-advisory` — `DONE`
+- **Task:** Resolved PR #1's conflict with `main`: merged `origin/main` (`bf82adf`) into `feat/readonly-watchdog` in a separate worktree and pushed that branch only. Nothing merged, nothing pushed to `main`.
+- **Files:** `README.md` on `feat/readonly-watchdog` (kept both the watchdog section and the advisory sections); all released.
+- **Locks:** `GIT_OPS` (held for the push only; released)
+- **Details:** 82 tests pass offline on the merged branch. Claim and release logged together because the whole operation took about two minutes.
+- **Status:** `RELEASED`
+
+### [2026-12-12 13:06] `claude-advisory` — `DONE`
+- **Task:** Updated `SUBMISSION_NOTES.md` on `docs/submission-notes` (PR #11) to name the game's hosted MCP server (PR #9) as the Durable Intelligence integration. Also posted review comments on PR #9 and PR #10 (comments only; no approvals, no merges).
+- **Files:** `SUBMISSION_NOTES.md` on `docs/submission-notes`; all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** Nothing pushed to `main`.
+- **Status:** `RELEASED`
