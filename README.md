@@ -23,6 +23,11 @@ uv run python tools/mock_server.py
 SPACERACE_API_URL=http://127.0.0.1:8787 SPACERACE_API_TOKEN=sr-local uv run python -m ground_segment.supervisor
 # Open http://127.0.0.1:8080/
 
+# 5c. Advisory planner: proposals only, $0 read-only inputs (never submits actions)
+uv run --no-sync python tools/advise.py economy
+uv run --no-sync python tools/advise.py power-sats --pad earth_mojave --pad earth_plesetsk
+uv run --no-sync python tools/advise.py transfer leo_return geo_ring
+
 # 6. Bootstrap Azure team accounts, hack-rg, and 17 resource providers (trial owner, idempotent)
 /opt/homebrew/bin/bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 
