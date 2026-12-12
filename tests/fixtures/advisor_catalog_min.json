@@ -1,0 +1,242 @@
+{
+ "nodes": [
+  {
+   "id": "geo_ring",
+   "kind": "orbital",
+   "collision_risk_pct": 6.7,
+   "orbital_elements": {
+    "a": 42164.0,
+    "arg_periapsis_deg": 0.0,
+    "e": 0.0002,
+    "inc_deg": 0.2,
+    "lat_deg": null,
+    "lon_asc_node_deg": 0.0,
+    "lon_deg": null,
+    "mean_anomaly_0_deg": 65.0,
+    "parent": "earth",
+    "period_hours": 23.934
+   },
+   "orbital_debris_t": 5.1
+  },
+  {
+   "id": "leo_return",
+   "kind": "orbital",
+   "collision_risk_pct": 55.0,
+   "orbital_elements": {
+    "a": 6778.0,
+    "arg_periapsis_deg": 40.0,
+    "e": 0.0006,
+    "inc_deg": 51.64,
+    "lat_deg": null,
+    "lon_asc_node_deg": 112.0,
+    "lon_deg": null,
+    "mean_anomaly_0_deg": 180.0,
+    "parent": "earth",
+    "period_hours": 1.544
+   },
+   "orbital_debris_t": 12.0
+  },
+  {
+   "id": "leo_freeflyer",
+   "kind": "orbital",
+   "collision_risk_pct": 36.0,
+   "orbital_elements": {
+    "a": 6938.0,
+    "arg_periapsis_deg": 20.0,
+    "e": 0.0012,
+    "inc_deg": 28.5,
+    "lat_deg": null,
+    "lon_asc_node_deg": 148.0,
+    "lon_deg": null,
+    "mean_anomaly_0_deg": 95.0,
+    "parent": "earth",
+    "period_hours": 1.598
+   },
+   "orbital_debris_t": 9.7
+  },
+  {
+   "id": "leo_equatorial",
+   "kind": "orbital",
+   "collision_risk_pct": 40.0,
+   "orbital_elements": {
+    "a": 6778.0,
+    "arg_periapsis_deg": 0.0,
+    "e": 0.0004,
+    "inc_deg": 2.5,
+    "lat_deg": null,
+    "lon_asc_node_deg": 18.0,
+    "lon_deg": null,
+    "mean_anomaly_0_deg": 35.0,
+    "parent": "earth",
+    "period_hours": 1.544
+   },
+   "orbital_debris_t": 18.8
+  },
+  {
+   "id": "sso_polar",
+   "kind": "orbital",
+   "collision_risk_pct": 100.0,
+   "orbital_elements": {
+    "a": 6998.0,
+    "arg_periapsis_deg": 90.0,
+    "e": 0.0008,
+    "inc_deg": 97.6,
+    "lat_deg": null,
+    "lon_asc_node_deg": 78.0,
+    "lon_deg": null,
+    "mean_anomaly_0_deg": 110.0,
+    "parent": "earth",
+    "period_hours": 1.618
+   },
+   "orbital_debris_t": 110.5
+  },
+  {
+   "id": "meo_ring",
+   "kind": "orbital",
+   "collision_risk_pct": 1.9,
+   "orbital_elements": {
+    "a": 26578.0,
+    "arg_periapsis_deg": 15.0,
+    "e": 0.001,
+    "inc_deg": 55.0,
+    "lat_deg": null,
+    "lon_asc_node_deg": 45.0,
+    "lon_deg": null,
+    "mean_anomaly_0_deg": 210.0,
+    "parent": "earth",
+    "period_hours": 11.967
+   },
+   "orbital_debris_t": 1.6
+  }
+ ],
+ "modules": [
+  {
+   "kind": "frame_orbital",
+   "mass_t": 3.0,
+   "import_cost": 34000.0,
+   "power_gen_kw": 0.0,
+   "power_draw_kw": 4.0,
+   "isp_s": 0.0,
+   "propellant_capacity_t": 18.0,
+   "max_payload_mass_t": 32.0
+  },
+  {
+   "kind": "solar_array",
+   "mass_t": 0.85,
+   "import_cost": 15000.0,
+   "power_gen_kw": 120.0,
+   "power_draw_kw": 0.0,
+   "isp_s": 0.0,
+   "propellant_capacity_t": 0.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "battery_bank",
+   "mass_t": 2.0,
+   "import_cost": 16000.0,
+   "power_gen_kw": 0.0,
+   "power_draw_kw": 0.0,
+   "isp_s": 0.0,
+   "propellant_capacity_t": 0.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "radiator",
+   "mass_t": 1.0,
+   "import_cost": 9000.0,
+   "power_gen_kw": 0.0,
+   "power_draw_kw": 1.5,
+   "isp_s": 0.0,
+   "propellant_capacity_t": 0.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "thruster",
+   "mass_t": 1.4,
+   "import_cost": 21000.0,
+   "power_gen_kw": 0.0,
+   "power_draw_kw": 2.0,
+   "isp_s": 450.0,
+   "propellant_capacity_t": 14.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "ntp_thruster",
+   "mass_t": 2.8,
+   "import_cost": 46000.0,
+   "power_gen_kw": 16.0,
+   "power_draw_kw": 4.0,
+   "isp_s": 850.0,
+   "propellant_capacity_t": 22.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "ion_thruster",
+   "mass_t": 1.9,
+   "import_cost": 58000.0,
+   "power_gen_kw": 0.0,
+   "power_draw_kw": 42.0,
+   "isp_s": 2800.0,
+   "propellant_capacity_t": 14.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "propellant_tank",
+   "mass_t": 1.0,
+   "import_cost": 7500.0,
+   "power_gen_kw": 0.0,
+   "power_draw_kw": 1.0,
+   "isp_s": 0.0,
+   "propellant_capacity_t": 54.0,
+   "max_payload_mass_t": 0.0
+  },
+  {
+   "kind": "solar_power_transmitter",
+   "mass_t": 3.8,
+   "import_cost": 68000.0,
+   "power_gen_kw": 420.0,
+   "power_draw_kw": 12.0,
+   "isp_s": 0.0,
+   "propellant_capacity_t": 0.0,
+   "max_payload_mass_t": 0.0
+  }
+ ],
+ "earth_spaceports": [
+  {
+   "archetype": "industrial",
+   "base_clear_weather_prob": 0.9,
+   "elevation_m": 851.0,
+   "id": "earth_mojave",
+   "lat_deg": 35.059,
+   "lon_deg": -118.151,
+   "manufacturing_cost_mult": 0.86,
+   "max_azimuth_deg": 185.0,
+   "min_azimuth_deg": 45.0,
+   "name": "Mojave Air & Space Port",
+   "propellant_cost_mult": 0.9,
+   "region": "California, USA"
+  },
+  {
+   "archetype": "polar",
+   "base_clear_weather_prob": 0.74,
+   "elevation_m": 130.0,
+   "id": "earth_plesetsk",
+   "lat_deg": 62.927,
+   "lon_deg": 40.575,
+   "manufacturing_cost_mult": 0.88,
+   "max_azimuth_deg": 98.0,
+   "min_azimuth_deg": -15.0,
+   "name": "Plesetsk Cosmodrome",
+   "propellant_cost_mult": 0.84,
+   "region": "Arkhangelsk, Russia"
+  }
+ ],
+ "spot_prices_by_hub": {
+  "earth_mojave": {
+   "lh2": 563.1,
+   "lox": 167.06,
+   "structural_parts": 3574.85,
+   "xenon": 7177.5
+  }
+ }
+}

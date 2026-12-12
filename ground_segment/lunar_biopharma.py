@@ -1,0 +1,1103 @@
+"""Autonomous Lunar Zero-G Biopharma Monopoly Engine (`LunarBiopharmaGuild`).
+
+Executes the end-to-end Earth -> leo_return -> llo_depot -> shackleton_rim -> llo_depot -> Earth
+Zero-G Biopharma ($241.8k/t, 0%-saturated) production & direct lunar Earth-return loop:
+
+1. Bootstrap ISRU (`auto_lunar_isru_bootstrap`):
+   - Strictly respects <= 38.0t live Mk-II payload cap to `leo_return` (az=49.25 deg, ~0 m/s plane change).
+   - Launch 1 (37.25t): `bp_lunar_heavy_tug_72t` (10.8t) + `bp_lunar_south_pole_isru_mk1` (19.45t) + 7.0t hydrolox.
+   - Launch 2 (37.5t): 37.5t hydrolox tanker (+ Stage-2 scavenging) -> fills tug to 72t -> TLI to `llo_depot`.
+   - Dynamic Arrival Fuel Check at `llo_depot`: lands directly at `shackleton_rim` if >= 17t fuel remains,
+     or cleanly triggers a contingency tanker leg if exponential burn left < 17t.
+2. Lunar Surface Ops (`step_lunar_surface_ops`):
+   - Rotates `extract_target` (`water_ice` / `rare_earths` / `regolith`) & `recipe` (`electrolyze_ice` /
+     `refine_rare_earths` / `smelt_regolith`) and fires zero-fuel `fire_mass_driver` shots to `llo_depot`.
+3. LLO Capsule & Fabricator Bootstrap (`auto_llo_capsule_bootstrap`):
+   - Delivers 1x HITL-certified `bp_lunar_return_capsule_v1` + 1x `bp_ff_spares_fabricator` to `llo_depot`
+     so Capsule #1 drops +$1.7M immediately and `llo_shipyard_1` can fabricate $0-cash capsules locally.
+4. LLO Biopharma Synthesis & Direct Lunar Return (`step_llo_biopharma_and_return`):
+   - Runs `zero_g_biopharma` (`$108k/tick` per `shipyard_core`, automatic `zblan_optical_fiber` fallback),
+     dispatches direct lunar returns (`entry_fpa_deg=-6.0`, `tof_hours=84.0`, `7.5t` cargo),
+     and drip-sells returned biopharma/ZBLAN on Earth via `spot_trade`.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+from .client import SpaceRaceClient
+from .config import GroundConfig
+from .db import GroundDB, parse_assembly_comms_health
+
+log = logging.getLogger("spacerace.lunar_biopharma")
+
+MK2_BLUEPRINT = "bp_heavy_reusable_mk2"
+TUG_72T_BLUEPRINT = "bp_lunar_heavy_tug_72t"
+TUG_36T_BLUEPRINT = "bp_cislunar_tug_36t"
+LUNAR_ISRU_BLUEPRINT = "bp_lunar_south_pole_isru_mk1"
+LUNAR_CAPSULE_BLUEPRINT = "bp_lunar_return_capsule_v1"
+FABRICATOR_BLUEPRINT = "bp_ff_spares_fabricator"
+
+SITE_FDIR_PROGRAM = "site_fdir_overclock_v3"
+ASCENT_PROGRAM = "ascent_universal_v1"
+BOOSTER_PROGRAM = "booster_asds_v1"
+POWERED_DESCENT_PROGRAM = "powered_descent_univ_v2"
+REENTRY_PROGRAM = "reentry_lifting_v1"
+
+STAGING_HUB = "leo_return"
+LEO_RETURN_AZ_DEG = 49.25
+LLO_HUB = "llo_depot"
+LUNAR_SURFACE_SITE = "shackleton_rim"
+
+# Live HITL-certified corridor for bp_lunar_return_capsule_v1 (7.5t cargo, 10950 m/s -> 7.57 m/s touchdown)
+LUNAR_REENTRY_FPA_DEG = -6.0
+LUNAR_CAPSULE_PAYLOAD_T = 7.5
+TLI_TOF_HOURS = 118.0
+TEI_TOF_HOURS = 84.0
+LUNAR_DESCENT_TOF_HOURS = 2.0
+MIN_LANDING_FUEL_T = 17.0
+
+# Exact stoichiometric hydrolox (85.7% LOX / 14.3% LH2)
+HYDROLOX_LOX_FRAC = 0.857
+HYDROLOX_LH2_FRAC = 0.143
+
+
+def solve_cislunar_transfer(origin: str, destination: str, depart_tick: int) -> Dict[str, Any]:
+    """Return validated cislunar Hohmann/Lambert transfer parameters for launch_transit."""
+    if origin in ("leo_return", "leo_freeflyer") and destination == LLO_HUB:
+        return {
+            "origin": origin,
+            "destination": destination,
+            "depart_tick": int(depart_tick),
+            "tof_hours": TLI_TOF_HOURS,
+            "transfer_mode": "hohmann",
+            "est_dv_ms": 4_612.0,
+        }
+    if origin == LLO_HUB and destination.startswith("earth"):
+        return {
+            "origin": origin,
+            "destination": destination,
+            "depart_tick": int(depart_tick),
+            "tof_hours": TEI_TOF_HOURS,
+            "transfer_mode": "hohmann",
+            "entry_fpa_deg": LUNAR_REENTRY_FPA_DEG,
+            "est_dv_ms": 1_050.0,
+        }
+    if origin == LLO_HUB and (destination == LUNAR_SURFACE_SITE or destination.startswith("site:moon:")):
+        return {
+            "origin": origin,
+            "destination": destination,
+            "depart_tick": int(depart_tick),
+            "tof_hours": LUNAR_DESCENT_TOF_HOURS,
+            "transfer_mode": "hohmann",
+            "est_dv_ms": 2_100.0,
+        }
+    raise ValueError(f"Unsupported cislunar leg: {origin} -> {destination}")
+
+
+class LunarBiopharmaGuild:
+    """Self-sustaining autonomous Lunar ISRU + LLO Zero-G Biopharma Monopoly Guild."""
+
+    def __init__(self, config: GroundConfig, db: GroundDB, client: SpaceRaceClient) -> None:
+        self.config = config
+        self.db = db
+        self.client = client
+
+        self._last_surface_policy_tick: int = int(self.db.kv_get("lunar_last_surface_policy_tick", -999) or -999)
+        self._last_mass_driver_tick: int = int(self.db.kv_get("lunar_last_mass_driver_tick", -999) or -999)
+        self._last_llo_policy_tick: int = int(self.db.kv_get("lunar_last_llo_policy_tick", -999) or -999)
+        self._last_capsule_launch_tick: int = int(self.db.kv_get("lunar_last_capsule_launch_tick", -999) or -999)
+        self._last_capsule_fab_tick: int = int(self.db.kv_get("lunar_last_capsule_fab_tick", -999) or -999)
+        self._last_sell_tick: int = int(self.db.kv_get("lunar_last_sell_tick", -999) or -999)
+        self._water_ice_scarce_until_tick: int = int(self.db.kv_get("lunar_water_ice_scarce_until", -999) or -999)
+        self._capsules_returned: int = int(self.db.kv_get("lunar_capsules_returned", 0) or 0)
+        self._mass_driver_shots: int = int(self.db.kv_get("lunar_mass_driver_shots", 0) or 0)
+
+    # ------------------------------------------------------------------
+    # Lease & Treasury Helpers
+    # ------------------------------------------------------------------
+
+    def _acquire_pad_lease(self, pad_id: str, mission_id: str, tick: int, ttl: int = 30) -> bool:
+        row = self.db.conn.execute(
+            "SELECT mission_id, expires_tick FROM asset_leases WHERE asset_id = ?",
+            (pad_id,),
+        ).fetchone()
+        if row and int(row["expires_tick"]) > tick and str(row["mission_id"]) != mission_id:
+            return False
+        with self.db.conn:
+            self.db.conn.execute(
+                "INSERT OR REPLACE INTO asset_leases(asset_id, asset_kind, holder_guild, mission_id, leased_tick, expires_tick) VALUES (?, ?, ?, ?, ?, ?)",
+                (pad_id, "earth_pad", "lunar_biopharma", mission_id, tick, tick + ttl),
+            )
+        return True
+
+    def _release_pad_lease(self, pad_id: str) -> None:
+        with self.db.conn:
+            self.db.conn.execute("DELETE FROM asset_leases WHERE asset_id = ?", (pad_id,))
+
+    def _treasury_allows_spend(self, telem: Dict[str, Any], est_cost_usd: float, buffer_usd: float = 100_000.0) -> bool:
+        cash = float(telem.get("cash_usd", 0.0) or 0.0)
+        debt = float(telem.get("credit_debt", 0.0) or 0.0)
+        fortress = max(1_000_000.0, self.config.fortress_reserve_usd, 0.20 * cash)
+        return (debt <= 1.0) and ((cash - est_cost_usd) >= (fortress + buffer_usd))
+
+    def _fleet_health_ok(self, telem: Dict[str, Any]) -> bool:
+        for asm in telem.get("assemblies", []):
+            if asm.get("in_transit"):
+                continue
+            info = parse_assembly_comms_health(asm)
+            if info["comms_state"] == "BLACKOUT" or info["health"] is None:
+                continue
+            if float(info["health"]) < 0.80:
+                return False
+        return True
+
+    def _find_assemblies(
+        self,
+        telem: Dict[str, Any],
+        *,
+        node_id: Optional[str] = None,
+        label_tokens: Tuple[str, ...] = (),
+        include_in_transit: bool = False,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for asm in telem.get("assemblies", []):
+            if not include_in_transit and asm.get("in_transit"):
+                continue
+            if node_id is not None and str(asm.get("node_id", "")) != node_id:
+                continue
+            lbl = str(asm.get("label", "")).lower()
+            if label_tokens and not any(tok in lbl for tok in label_tokens):
+                continue
+            out.append(asm)
+        return out
+
+    def _has_lunar_isru(self, telem: Dict[str, Any]) -> bool:
+        for asm in telem.get("assemblies", []):
+            if asm.get("in_transit"):
+                continue
+            nid = str(asm.get("node_id", ""))
+            lbl = str(asm.get("label", "")).lower()
+            if (nid == LUNAR_SURFACE_SITE or nid.startswith("site:moon:")) and "tug" not in lbl and (
+                "isru" in lbl or "lunar_miner" in lbl or "south_pole" in lbl
+            ):
+                return True
+        return False
+
+    def _has_llo_shipyard(self, telem: Dict[str, Any]) -> bool:
+        return bool(self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("shipyard", "biopharma_foundry")))
+
+    def _has_llo_fabricator(self, telem: Dict[str, Any]) -> bool:
+        return bool(self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("fabricator", "repair_tender")))
+
+    # ------------------------------------------------------------------
+    # Main Entrypoint
+    # ------------------------------------------------------------------
+
+    async def step(
+        self,
+        telem: Dict[str, Any],
+        new_receipts: List[Dict[str, Any]],
+        macro_rankings: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Run all Lunar Biopharma loops: ISRU bootstrap, surface mining/mass-driver, LLO synthesis & Earth returns."""
+        tick = int(telem["tick"])
+        if tick <= 25:
+            return {"active": False, "reason": "bootstrap"}
+
+        self._ingest_receipts(new_receipts, tick)
+
+        # 1. Advance active Lunar workflows first
+        active_wfs = [
+            w
+            for w in self.db.list_workflows(active_only=True)
+            if w["kind"] in ("auto_lunar_isru_bootstrap", "auto_llo_fuel_contingency", "auto_llo_capsule_bootstrap")
+        ]
+        for wf in active_wfs:
+            if wf["kind"] == "auto_lunar_isru_bootstrap":
+                await self._advance_isru_bootstrap(wf, telem, new_receipts)
+            elif wf["kind"] == "auto_llo_fuel_contingency":
+                await self._advance_fuel_contingency(wf, telem, new_receipts)
+            elif wf["kind"] == "auto_llo_capsule_bootstrap":
+                await self._advance_capsule_bootstrap(wf, telem, new_receipts)
+
+        # 2. Spawn ISRU bootstrap if we have llo_shipyard_1 but no Lunar surface ISRU yet
+        if not active_wfs and self._has_llo_shipyard(telem) and not self._has_lunar_isru(telem):
+            await self._maybe_spawn_isru_bootstrap(telem)
+
+        # 3. Once Lunar ISRU is live: run surface mining rotation + mass driver + capsule/fab bootstrap + LLO synthesis/return
+        if self._has_lunar_isru(telem):
+            self.db.kv_set("lunar_biopharma_feedstock_ready", True)
+            await self._step_lunar_surface_ops(telem)
+            if not active_wfs and not self._has_llo_fabricator(telem):
+                await self._maybe_spawn_capsule_bootstrap(telem)
+            await self._step_llo_biopharma_and_return(telem)
+
+        # 4. Always sell any returned zero_g_biopharma / zblan_fiber on Earth
+        await self._step_earth_export_sell(telem, new_receipts)
+
+        return self.status_snapshot(telem)
+
+    def _ingest_receipts(self, receipts: List[Dict[str, Any]], tick: int) -> None:
+        for rec in receipts:
+            summary = str(rec.get("summary", "")).lower()
+            if not rec.get("ok"):
+                if "water_ice" in summary and ("insufficient" in summary or "biopharma" in summary):
+                    self._water_ice_scarce_until_tick = tick + 25
+                    self.db.kv_set("lunar_water_ice_scarce_until", self._water_ice_scarce_until_tick)
+            else:
+                if "mass_driver" in summary or "catapult" in summary:
+                    self._mass_driver_shots += 1
+                    self.db.kv_set("lunar_mass_driver_shots", self._mass_driver_shots)
+
+    # ------------------------------------------------------------------
+    # Workflow 1: 2-Launch <=38t ISRU Bootstrap (leo_return -> llo_depot -> shackleton_rim)
+    # ------------------------------------------------------------------
+
+    async def _maybe_spawn_isru_bootstrap(self, telem: Dict[str, Any]) -> None:
+        tick = int(telem["tick"])
+        if str(telem.get("home_weather", {}).get("clearance", "clear")) == "scrub":
+            return
+        home_pad = str(telem.get("home_spaceport_id", "")).strip()
+        if not home_pad or not self._fleet_health_ok(telem):
+            return
+        # Launch 1 conservative est cost (matches client.py TreasuryGuard): ~$885k -> require $920k + $100k buffer
+        if not self._treasury_allows_spend(telem, est_cost_usd=920_000.0, buffer_usd=100_000.0):
+            return
+
+        wf_id = f"wf-lunar-isru-{tick}"
+        if not self._acquire_pad_lease(home_pad, wf_id, tick, ttl=35):
+            return
+
+        spec = {
+            "home_pad": home_pad,
+            "staging_hub": STAGING_HUB,
+            "launch_az_deg": LEO_RETURN_AZ_DEG,
+            "target_surface": LUNAR_SURFACE_SITE,
+        }
+        ctx = {"started_tick": tick, "l1_mk2_id": None, "tug_kit_id": None, "isru_kit_id": None, "tug_asm_id": None}
+        self.db.upsert_workflow(wf_id, "auto_lunar_isru_bootstrap", "L1_BUILD", spec, ctx, tick)
+        self.db.log_agent_decision(
+            tick,
+            "lunar_biopharma",
+            "isru_bootstrap_spawned",
+            f"Spawned 2-launch <=38t Lunar ISRU deployment ({home_pad} -> {STAGING_HUB} -> {LLO_HUB} -> {LUNAR_SURFACE_SITE})",
+            {"workflow_id": wf_id},
+        )
+
+    async def _advance_isru_bootstrap(
+        self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]
+    ) -> None:
+        tick = int(telem["tick"])
+        wf_id = wf["workflow_id"]
+        state = wf["state"]
+        spec = wf["spec"]
+        ctx = dict(wf["context"])
+        home_pad = str(spec["home_pad"])
+
+        if tick - int(ctx.get("started_tick", tick)) > 160:
+            self._release_pad_lease(home_pad)
+            self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="Lunar ISRU bootstrap timeout (>160t)")
+            return
+
+        if state == "L1_BUILD":
+            key = f"{wf_id}:l1_build"
+            if not self.db.has_dispatched(key):
+                mk2_lbl = f"mk2_lun1_{tick}"
+                tug_lbl = f"kit_luntug_{tick}"
+                isru_lbl = f"kit_lunisru_{tick}"
+                ctx.update({"l1_mk2_label": mk2_lbl, "tug_kit_label": tug_lbl, "isru_kit_label": isru_lbl})
+                # Launch 1 total payload: 10.8t tug + 19.45t ISRU + 7.0t hydrolox = 37.25t <= 38.0t!
+                actions = [
+                    {"kind": "build_assembly", "blueprint_id": MK2_BLUEPRINT, "node_id": home_pad, "label": mk2_lbl, "packed": False, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": TUG_72T_BLUEPRINT, "node_id": home_pad, "label": tug_lbl, "packed": True, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": LUNAR_ISRU_BLUEPRINT, "node_id": home_pad, "label": isru_lbl, "packed": True, "insured": False},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 388.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 47.0},
+                ]
+                res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                if not res.get("ok"):
+                    self._release_pad_lease(home_pad)
+                    self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error=str(res.get("reason", "L1_BUILD blocked")))
+                    return
+                self.db.upsert_workflow(wf_id, wf["kind"], "L1_WAIT_BUILD", spec, ctx, tick)
+
+        elif state == "L1_WAIT_BUILD":
+            for r in receipts:
+                if not r.get("ok") or not r.get("created_id"):
+                    continue
+                s = str(r.get("summary", ""))
+                if ctx.get("l1_mk2_label") and ctx["l1_mk2_label"] in s:
+                    ctx["l1_mk2_id"] = r["created_id"]
+                    ctx["mk2_id"] = r["created_id"]  # Protect from mechanics Orphan Stage Reaper until scavenged!
+                if ctx.get("tug_kit_label") and ctx["tug_kit_label"] in s:
+                    ctx["tug_kit_id"] = r["created_id"]
+                if ctx.get("isru_kit_label") and ctx["isru_kit_label"] in s:
+                    ctx["isru_kit_id"] = r["created_id"]
+            if ctx.get("l1_mk2_id") and ctx.get("tug_kit_id") and ctx.get("isru_kit_id"):
+                key = f"{wf_id}:l1_launch"
+                if not self.db.has_dispatched(key):
+                    if str(telem.get("home_weather", {}).get("clearance", "clear")) == "scrub":
+                        self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+                        return
+                    actions = [
+                        {"kind": "refuel_assembly", "assembly_id": ctx["l1_mk2_id"], "lox_tonnes": 781.2, "lch4_tonnes": 143.0, "lh2_tonnes": 45.7},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["l1_mk2_id"], "phase": "ascent", "program_id": ASCENT_PROGRAM},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["l1_mk2_id"], "phase": "booster_landing", "program_id": BOOSTER_PROGRAM},
+                        {
+                            "kind": "launch_transit",
+                            "assembly_id": ctx["l1_mk2_id"],
+                            "destination_node": STAGING_HUB,
+                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "kits": [ctx["tug_kit_id"], ctx["isru_kit_id"]],
+                            "cargo": {"lox": 6.0, "lh2": 1.0},
+                            "weather_override": False,
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                self._release_pad_lease(home_pad)
+                ctx["l1_launch_tick"] = tick
+                self.db.upsert_workflow(wf_id, wf["kind"], "L1_IN_TRANSIT", spec, ctx, tick)
+            else:
+                self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+
+        elif state == "L1_IN_TRANSIT":
+            if tick < int(ctx.get("l1_launch_tick", tick)) + 3:
+                return
+            key = f"{wf_id}:l1_deploy"
+            if not self.db.has_dispatched(key):
+                tug_asm_lbl = f"lunar_isru_tug_{tick}"
+                ctx["tug_asm_label"] = tug_asm_lbl
+                actions = [
+                    {"kind": "deploy_kit", "kit_id": ctx["tug_kit_id"], "label": tug_asm_lbl},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["l1_deploy_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "L1_SCAVENGE", spec, ctx, tick)
+
+        elif state == "L1_SCAVENGE":
+            for r in receipts:
+                if r.get("ok") and r.get("created_id") and ctx.get("tug_asm_label") and ctx["tug_asm_label"] in str(r.get("summary", "")):
+                    ctx["tug_asm_id"] = r["created_id"]
+            if not ctx.get("tug_asm_id"):
+                # Fallback lookup from telemetry pulse
+                for a in self._find_assemblies(telem, node_id=STAGING_HUB, label_tokens=(str(ctx.get("tug_asm_label", "")).lower(),)):
+                    ctx["tug_asm_id"] = a["assembly_id"]
+                    break
+            if not ctx.get("tug_asm_id") and tick < int(ctx.get("l1_deploy_tick", tick)) + 4:
+                self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+                return
+            tug_ref = str(ctx.get("tug_asm_id") or ctx.get("tug_asm_label"))
+            key = f"{wf_id}:l1_scavenge"
+            if not self.db.has_dispatched(key):
+                # Scavenge Stage-2 residual hydrolox (conservative 11t < 14.6t live) + 6t out of 7t delivered (boiloff-safe), then scrap Stage-2
+                actions = [
+                    {"kind": "bind_site_autonomy", "assembly_id": tug_ref, "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "bind_flight_software", "assembly_id": tug_ref, "phase": "powered_descent", "program_id": POWERED_DESCENT_PROGRAM},
+                    {"kind": "refuel_assembly", "assembly_id": tug_ref, "from_assembly_id": ctx["l1_mk2_id"], "lox_tonnes": 9.43, "lh2_tonnes": 1.57},
+                    {"kind": "refuel_assembly", "assembly_id": tug_ref, "lox_tonnes": 5.14, "lh2_tonnes": 0.86},
+                    {"kind": "scrap_assembly", "assembly_id": ctx["l1_mk2_id"]},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["mk2_id"] = None
+            self.db.upsert_workflow(wf_id, wf["kind"], "L2_WAIT_CASH", spec, ctx, tick)
+
+        elif state == "L2_WAIT_CASH":
+            if str(telem.get("home_weather", {}).get("clearance", "clear")) == "scrub":
+                return
+            # Launch 2 tanker conservative est cost (matches client.py TreasuryGuard): ~$645k -> require $720k + $50k buffer
+            if not self._treasury_allows_spend(telem, est_cost_usd=720_000.0, buffer_usd=50_000.0):
+                return
+            if not self._acquire_pad_lease(home_pad, wf_id, tick, ttl=30):
+                return
+            key = f"{wf_id}:l2_build"
+            if not self.db.has_dispatched(key):
+                mk2_lbl = f"mk2_lun2_{tick}"
+                ctx["l2_mk2_label"] = mk2_lbl
+                # Launch 2 hydrolox tanker with +1.2t LH2 boiloff headroom: 31.0t LOX + 6.0t LH2 = 37.0t <= 38.0t!
+                actions = [
+                    {"kind": "build_assembly", "blueprint_id": MK2_BLUEPRINT, "node_id": home_pad, "label": mk2_lbl, "packed": False, "insured": False},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 413.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 52.5},
+                ]
+                res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                if not res.get("ok"):
+                    self._release_pad_lease(home_pad)
+                    return
+                self.db.upsert_workflow(wf_id, wf["kind"], "L2_WAIT_BUILD", spec, ctx, tick)
+
+        elif state == "L2_WAIT_BUILD":
+            for r in receipts:
+                if r.get("ok") and r.get("created_id") and ctx.get("l2_mk2_label") and ctx["l2_mk2_label"] in str(r.get("summary", "")):
+                    ctx["l2_mk2_id"] = r["created_id"]
+                    ctx["mk2_id"] = r["created_id"]  # Protect from mechanics Orphan Stage Reaper until scavenged!
+            if ctx.get("l2_mk2_id"):
+                if str(telem.get("home_weather", {}).get("clearance", "clear")) == "scrub":
+                    self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+                    return
+                key = f"{wf_id}:l2_launch"
+                if not self.db.has_dispatched(key):
+                    actions = [
+                        {"kind": "refuel_assembly", "assembly_id": ctx["l2_mk2_id"], "lox_tonnes": 781.2, "lch4_tonnes": 143.0, "lh2_tonnes": 45.7},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["l2_mk2_id"], "phase": "ascent", "program_id": ASCENT_PROGRAM},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["l2_mk2_id"], "phase": "booster_landing", "program_id": BOOSTER_PROGRAM},
+                        {
+                            "kind": "launch_transit",
+                            "assembly_id": ctx["l2_mk2_id"],
+                            "destination_node": STAGING_HUB,
+                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "cargo": {"lox": 31.0, "lh2": 6.0},
+                            "weather_override": False,
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                self._release_pad_lease(home_pad)
+                ctx["l2_launch_tick"] = tick
+                self.db.upsert_workflow(wf_id, wf["kind"], "L2_IN_TRANSIT", spec, ctx, tick)
+            else:
+                self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+
+        elif state == "L2_IN_TRANSIT":
+            if tick < int(ctx.get("l2_launch_tick", tick)) + 3:
+                return
+            tug_ref = str(ctx.get("tug_asm_id") or ctx.get("tug_asm_label"))
+            plan = solve_cislunar_transfer(STAGING_HUB, LLO_HUB, tick)
+            key = f"{wf_id}:tli_depart"
+            if not self.db.has_dispatched(key):
+                # Boiloff-safe stoichiometric load (11t Stage-2 + 33t node = +44t on top of 17t = 61t), scrap Stage-2, depart TLI!
+                actions = [
+                    {"kind": "refuel_assembly", "assembly_id": tug_ref, "from_assembly_id": ctx["l2_mk2_id"], "lox_tonnes": 9.43, "lh2_tonnes": 1.57},
+                    {"kind": "refuel_assembly", "assembly_id": tug_ref, "lox_tonnes": 28.28, "lh2_tonnes": 4.72},
+                    {"kind": "scrap_assembly", "assembly_id": ctx["l2_mk2_id"]},
+                    {
+                        "kind": "launch_transit",
+                        "assembly_id": tug_ref,
+                        "destination_node": LLO_HUB,
+                        "kits": [ctx["isru_kit_id"]],
+                        "tof_hours": float(plan["tof_hours"]),
+                        "transfer_mode": str(plan["transfer_mode"]),
+                    },
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["mk2_id"] = None
+            ctx["tli_depart_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "TLI_CRUISE", spec, ctx, tick)
+
+        elif state == "TLI_CRUISE":
+            tug_ref = str(ctx.get("tug_asm_id") or "")
+            tug_lbl = str(ctx.get("tug_asm_label") or "").lower()
+            tug_asm = None
+            for a in telem.get("assemblies", []):
+                if a.get("in_transit"):
+                    continue
+                if str(a.get("node_id", "")) == LLO_HUB and (
+                    (tug_ref and str(a.get("assembly_id", "")) == tug_ref)
+                    or (tug_lbl and str(a.get("label", "")).lower() == tug_lbl)
+                ):
+                    tug_asm = a
+                    break
+            if tug_asm is None:
+                return
+
+            fuel_t = float(tug_asm.get("fuel_t", 0.0) or 0.0)
+            tug_id = str(tug_asm["assembly_id"])
+            ctx["tug_asm_id"] = tug_id
+            if fuel_t >= MIN_LANDING_FUEL_T:
+                # Direct powered descent to shackleton_rim with HITL-certified powered_descent_univ_v2!
+                desc_plan = solve_cislunar_transfer(LLO_HUB, LUNAR_SURFACE_SITE, tick)
+                key = f"{wf_id}:shackleton_descent"
+                if not self.db.has_dispatched(key):
+                    actions = [
+                        {"kind": "bind_flight_software", "assembly_id": tug_id, "phase": "powered_descent", "program_id": POWERED_DESCENT_PROGRAM},
+                        {
+                            "kind": "launch_transit",
+                            "assembly_id": tug_id,
+                            "destination_node": LUNAR_SURFACE_SITE,
+                            "kits": [ctx["isru_kit_id"]],
+                            "tof_hours": float(desc_plan["tof_hours"]),
+                            "transfer_mode": str(desc_plan["transfer_mode"]),
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                ctx["descent_tick"] = tick
+                self.db.upsert_workflow(wf_id, wf["kind"], "LANDING_DESCENT", spec, ctx, tick)
+            else:
+                # Physics Catch #2: exponential TLI burn left < 17t fuel at LLO -> trigger clean fuel contingency!
+                self.db.log_agent_decision(
+                    tick,
+                    "lunar_biopharma",
+                    "llo_fuel_contingency_triggered",
+                    f"Tug {tug_id} arrived at {LLO_HUB} with {fuel_t:.1f}t (< {MIN_LANDING_FUEL_T:.0f}t needed for landing); queuing LLO fuel top-up",
+                    {"tug_id": tug_id, "fuel_t": fuel_t},
+                )
+                self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_LLO_FUEL", spec, ctx, tick)
+                # Spawn contingency tanker workflow if not already active
+                cont_id = f"wf-llo-fuel-{tick}"
+                self.db.upsert_workflow(
+                    cont_id,
+                    "auto_llo_fuel_contingency",
+                    "WAIT_CASH",
+                    {"home_pad": home_pad, "target_tug_id": tug_id, "needed_fuel_t": round(max(18.0 - fuel_t, 12.0), 1)},
+                    {"started_tick": tick, "parent_wf": wf_id},
+                    tick,
+                )
+
+        elif state == "WAIT_LLO_FUEL":
+            # Resume descent as soon as tug_asm_id at LLO_HUB has >= MIN_LANDING_FUEL_T
+            tug_id = str(ctx.get("tug_asm_id") or "")
+            for a in self._find_assemblies(telem, node_id=LLO_HUB):
+                if str(a.get("assembly_id", "")) == tug_id and float(a.get("fuel_t", 0.0) or 0.0) >= MIN_LANDING_FUEL_T:
+                    desc_plan = solve_cislunar_transfer(LLO_HUB, LUNAR_SURFACE_SITE, tick)
+                    key = f"{wf_id}:shackleton_descent_after_refuel"
+                    if not self.db.has_dispatched(key):
+                        actions = [
+                            {"kind": "bind_flight_software", "assembly_id": tug_id, "phase": "powered_descent", "program_id": POWERED_DESCENT_PROGRAM},
+                            {
+                                "kind": "launch_transit",
+                                "assembly_id": tug_id,
+                                "destination_node": LUNAR_SURFACE_SITE,
+                                "kits": [ctx["isru_kit_id"]],
+                                "tof_hours": float(desc_plan["tof_hours"]),
+                                "transfer_mode": str(desc_plan["transfer_mode"]),
+                            },
+                        ]
+                        await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                    ctx["descent_tick"] = tick
+                    self.db.upsert_workflow(wf_id, wf["kind"], "LANDING_DESCENT", spec, ctx, tick)
+                    return
+
+        elif state == "LANDING_DESCENT":
+            tug_id = str(ctx.get("tug_asm_id") or "")
+            landed = any(
+                str(a.get("assembly_id", "")) == tug_id
+                for a in self._find_assemblies(telem, node_id=LUNAR_SURFACE_SITE)
+            )
+            if not landed and tick < int(ctx.get("descent_tick", tick)) + 3:
+                return
+            if landed:
+                key = f"{wf_id}:deploy_shackleton_isru"
+                if not self.db.has_dispatched(key):
+                    isru_asm_lbl = f"lunar_south_pole_isru_{tick}"
+                    actions = [
+                        {"kind": "deploy_kit", "kit_id": ctx["isru_kit_id"], "label": isru_asm_lbl},
+                        {"kind": "bind_site_autonomy", "assembly_id": isru_asm_lbl, "program_id": SITE_FDIR_PROGRAM},
+                        {
+                            "kind": "set_policy",
+                            "assembly_id": isru_asm_lbl,
+                            "extract_target": "water_ice",
+                            "recipe": "electrolyze_ice",
+                            "enabled": True,
+                            "duty_cycle": 1.0,
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                self.db.kv_set("lunar_biopharma_feedstock_ready", True)
+                self.db.upsert_workflow(wf_id, wf["kind"], "COMPLETED", spec, ctx, tick)
+                self.db.log_agent_decision(
+                    tick,
+                    "lunar_biopharma",
+                    "shackleton_isru_live",
+                    f"Deployed Lunar South Pole ISRU + Mass Driver at {LUNAR_SURFACE_SITE}!",
+                    {"workflow_id": wf_id},
+                )
+
+    # ------------------------------------------------------------------
+    # Workflow 2: Contingency LLO Fuel Top-Up (if exponential TLI leaves < 17t)
+    # ------------------------------------------------------------------
+
+    async def _advance_fuel_contingency(
+        self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]
+    ) -> None:
+        tick = int(telem["tick"])
+        wf_id = wf["workflow_id"]
+        state = wf["state"]
+        spec = wf["spec"]
+        ctx = dict(wf["context"])
+        home_pad = str(spec["home_pad"])
+
+        if tick - int(ctx.get("started_tick", tick)) > 120:
+            self._release_pad_lease(home_pad)
+            self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="LLO fuel contingency timeout")
+            return
+
+        if state == "WAIT_CASH":
+            if str(telem.get("home_weather", {}).get("clearance", "clear")) == "scrub":
+                return
+            if not self._treasury_allows_spend(telem, est_cost_usd=680_000.0, buffer_usd=50_000.0):
+                return
+            if not self._acquire_pad_lease(home_pad, wf_id, tick, ttl=30):
+                return
+            key = f"{wf_id}:build"
+            if not self.db.has_dispatched(key):
+                mk2_lbl = f"mk2_llofuel_{tick}"
+                tug_lbl = f"kit_llofuel_tug_{tick}"
+                ctx.update({"mk2_label": mk2_lbl, "tug_kit_label": tug_lbl})
+                # 7.6t bp_cislunar_tug_36t + 29.5t hydrolox = 37.1t <= 38.0t! (+14t Stage-2 = 43.5t hydrolox)
+                actions = [
+                    {"kind": "build_assembly", "blueprint_id": MK2_BLUEPRINT, "node_id": home_pad, "label": mk2_lbl, "packed": False, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": TUG_36T_BLUEPRINT, "node_id": home_pad, "label": tug_lbl, "packed": True, "insured": False},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 407.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 50.5},
+                ]
+                res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                if not res.get("ok"):
+                    self._release_pad_lease(home_pad)
+                    return
+                self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_BUILD", spec, ctx, tick)
+
+        elif state == "WAIT_BUILD":
+            for r in receipts:
+                if not r.get("ok") or not r.get("created_id"):
+                    continue
+                s = str(r.get("summary", ""))
+                if ctx.get("mk2_label") and ctx["mk2_label"] in s:
+                    ctx["mk2_id"] = r["created_id"]
+                if ctx.get("tug_kit_label") and ctx["tug_kit_label"] in s:
+                    ctx["tug_kit_id"] = r["created_id"]
+            if ctx.get("mk2_id") and ctx.get("tug_kit_id"):
+                key = f"{wf_id}:launch"
+                if not self.db.has_dispatched(key):
+                    actions = [
+                        {"kind": "refuel_assembly", "assembly_id": ctx["mk2_id"], "lox_tonnes": 781.2, "lch4_tonnes": 143.0, "lh2_tonnes": 45.7},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["mk2_id"], "phase": "ascent", "program_id": ASCENT_PROGRAM},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["mk2_id"], "phase": "booster_landing", "program_id": BOOSTER_PROGRAM},
+                        {
+                            "kind": "launch_transit",
+                            "assembly_id": ctx["mk2_id"],
+                            "destination_node": STAGING_HUB,
+                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "kits": [ctx["tug_kit_id"]],
+                            "cargo": {"lox": 25.28, "lh2": 4.22},
+                            "weather_override": False,
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                self._release_pad_lease(home_pad)
+                ctx["launch_tick"] = tick
+                self.db.upsert_workflow(wf_id, wf["kind"], "IN_TRANSIT_LEO", spec, ctx, tick)
+            else:
+                self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+
+        elif state == "IN_TRANSIT_LEO":
+            if tick < int(ctx.get("launch_tick", tick)) + 3:
+                return
+            key = f"{wf_id}:deploy_tanker_tug"
+            if not self.db.has_dispatched(key):
+                lbl = f"llo_fuel_tug_{tick}"
+                ctx["tanker_tug_label"] = lbl
+                await self.client.dispatch_actions(
+                    key,
+                    [{"kind": "deploy_kit", "kit_id": ctx["tug_kit_id"], "label": lbl}],
+                    workflow_id=wf_id,
+                    current_tick=tick,
+                )
+            ctx["deploy_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "TLI_DEPART", spec, ctx, tick)
+
+        elif state == "TLI_DEPART":
+            if tick < int(ctx.get("deploy_tick", tick)) + 1:
+                return
+            tug_lbl = str(ctx.get("tanker_tug_label", ""))
+            plan = solve_cislunar_transfer(STAGING_HUB, LLO_HUB, tick)
+            key = f"{wf_id}:tli_fuel"
+            if not self.db.has_dispatched(key):
+                # Tanker tug carries 15.0t hydrolox cargo to LLO_HUB (plus burns ~24t from node/stage)
+                actions = [
+                    {"kind": "bind_site_autonomy", "assembly_id": tug_lbl, "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "refuel_assembly", "assembly_id": tug_lbl, "from_assembly_id": ctx["mk2_id"], "lox_tonnes": 11.14, "lh2_tonnes": 1.86},
+                    {"kind": "scrap_assembly", "assembly_id": ctx["mk2_id"]},
+                    {
+                        "kind": "launch_transit",
+                        "assembly_id": tug_lbl,
+                        "destination_node": LLO_HUB,
+                        "cargo": {"lox": 12.85, "lh2": 2.15},
+                        "tof_hours": float(plan["tof_hours"]),
+                        "transfer_mode": str(plan["transfer_mode"]),
+                    },
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["tli_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_LLO_ARRIVAL", spec, ctx, tick)
+
+        elif state == "WAIT_LLO_ARRIVAL":
+            if tick < int(ctx.get("tli_tick", tick)) + 14:
+                return
+            target_tug = str(spec["target_tug_id"])
+            key = f"{wf_id}:topup_target"
+            if not self.db.has_dispatched(key):
+                await self.client.dispatch_actions(
+                    key,
+                    [{"kind": "refuel_assembly", "assembly_id": target_tug, "lox_tonnes": 12.0, "lh2_tonnes": 2.0}],
+                    workflow_id=wf_id,
+                    current_tick=tick,
+                )
+            self.db.upsert_workflow(wf_id, wf["kind"], "COMPLETED", spec, ctx, tick)
+
+    # ------------------------------------------------------------------
+    # Workflow 3: Starter Return Capsule + Fabricator Bootstrap at llo_depot (Catch #3 Fix!)
+    # ------------------------------------------------------------------
+
+    async def _maybe_spawn_capsule_bootstrap(self, telem: Dict[str, Any]) -> None:
+        tick = int(telem["tick"])
+        if str(telem.get("home_weather", {}).get("clearance", "clear")) == "scrub":
+            return
+        home_pad = str(telem.get("home_spaceport_id", "")).strip()
+        if not home_pad or not self._fleet_health_ok(telem):
+            return
+        # 1 launch <= 38.0t: tug_36t (7.6t) + capsule_v1 (6.0t) + fabricator (11.2t) + 12.5t hydrolox = 37.3t (~$780k)
+        if not self._treasury_allows_spend(telem, est_cost_usd=800_000.0, buffer_usd=100_000.0):
+            return
+        wf_id = f"wf-llo-capfab-{tick}"
+        if not self._acquire_pad_lease(home_pad, wf_id, tick, ttl=30):
+            return
+        self.db.upsert_workflow(
+            wf_id,
+            "auto_llo_capsule_bootstrap",
+            "BUILD",
+            {"home_pad": home_pad},
+            {"started_tick": tick},
+            tick,
+        )
+
+    async def _advance_capsule_bootstrap(
+        self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]
+    ) -> None:
+        tick = int(telem["tick"])
+        wf_id = wf["workflow_id"]
+        state = wf["state"]
+        spec = wf["spec"]
+        ctx = dict(wf["context"])
+        home_pad = str(spec["home_pad"])
+
+        if tick - int(ctx.get("started_tick", tick)) > 100:
+            self._release_pad_lease(home_pad)
+            self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="LLO capsule bootstrap timeout")
+            return
+
+        if state == "BUILD":
+            key = f"{wf_id}:build"
+            if not self.db.has_dispatched(key):
+                mk2_lbl = f"mk2_llocap_{tick}"
+                tug_lbl = f"kit_captug_{tick}"
+                cap_lbl = f"kit_llocap_{tick}"
+                fab_lbl = f"kit_llofab_{tick}"
+                ctx.update({"mk2_label": mk2_lbl, "tug_kit_label": tug_lbl, "cap_kit_label": cap_lbl, "fab_kit_label": fab_lbl})
+                actions = [
+                    {"kind": "build_assembly", "blueprint_id": MK2_BLUEPRINT, "node_id": home_pad, "label": mk2_lbl, "packed": False, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": TUG_36T_BLUEPRINT, "node_id": home_pad, "label": tug_lbl, "packed": True, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": LUNAR_CAPSULE_BLUEPRINT, "node_id": home_pad, "label": cap_lbl, "packed": True, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": FABRICATOR_BLUEPRINT, "node_id": home_pad, "label": fab_lbl, "packed": True, "insured": False},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 392.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 48.0},
+                ]
+                res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                if not res.get("ok"):
+                    self._release_pad_lease(home_pad)
+                    self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error="Capsule bootstrap build blocked")
+                    return
+                self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_BUILD", spec, ctx, tick)
+
+        elif state == "WAIT_BUILD":
+            for r in receipts:
+                if not r.get("ok") or not r.get("created_id"):
+                    continue
+                s = str(r.get("summary", ""))
+                for lk, ik in (("mk2_label", "mk2_id"), ("tug_kit_label", "tug_kit_id"), ("cap_kit_label", "cap_kit_id"), ("fab_kit_label", "fab_kit_id")):
+                    if ctx.get(lk) and ctx[lk] in s:
+                        ctx[ik] = r["created_id"]
+            if all(ctx.get(k) for k in ("mk2_id", "tug_kit_id", "cap_kit_id", "fab_kit_id")):
+                key = f"{wf_id}:launch"
+                if not self.db.has_dispatched(key):
+                    actions = [
+                        {"kind": "refuel_assembly", "assembly_id": ctx["mk2_id"], "lox_tonnes": 781.2, "lch4_tonnes": 143.0, "lh2_tonnes": 45.7},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["mk2_id"], "phase": "ascent", "program_id": ASCENT_PROGRAM},
+                        {"kind": "bind_flight_software", "assembly_id": ctx["mk2_id"], "phase": "booster_landing", "program_id": BOOSTER_PROGRAM},
+                        {
+                            "kind": "launch_transit",
+                            "assembly_id": ctx["mk2_id"],
+                            "destination_node": STAGING_HUB,
+                            "launch_azimuth_deg": LEO_RETURN_AZ_DEG,
+                            "kits": [ctx["tug_kit_id"], ctx["cap_kit_id"], ctx["fab_kit_id"]],
+                            "cargo": {"lox": 10.7, "lh2": 1.8},
+                            "weather_override": False,
+                        },
+                    ]
+                    await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+                self._release_pad_lease(home_pad)
+                ctx["launch_tick"] = tick
+                self.db.upsert_workflow(wf_id, wf["kind"], "IN_TRANSIT_LEO", spec, ctx, tick)
+            else:
+                self.db.upsert_workflow(wf_id, wf["kind"], state, spec, ctx, tick)
+
+        elif state == "IN_TRANSIT_LEO":
+            if tick < int(ctx.get("launch_tick", tick)) + 3:
+                return
+            key = f"{wf_id}:deploy_tug"
+            if not self.db.has_dispatched(key):
+                lbl = f"llo_capfab_tug_{tick}"
+                ctx["tug_asm_label"] = lbl
+                await self.client.dispatch_actions(
+                    key,
+                    [{"kind": "deploy_kit", "kit_id": ctx["tug_kit_id"], "label": lbl}],
+                    workflow_id=wf_id,
+                    current_tick=tick,
+                )
+            ctx["deploy_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "TLI_DEPART", spec, ctx, tick)
+
+        elif state == "TLI_DEPART":
+            if tick < int(ctx.get("deploy_tick", tick)) + 1:
+                return
+            tug_lbl = str(ctx.get("tug_asm_label", ""))
+            plan = solve_cislunar_transfer(STAGING_HUB, LLO_HUB, tick)
+            key = f"{wf_id}:tli_capfab"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "bind_site_autonomy", "assembly_id": tug_lbl, "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "refuel_assembly", "assembly_id": tug_lbl, "from_assembly_id": ctx["mk2_id"], "lox_tonnes": 11.14, "lh2_tonnes": 1.86},
+                    {"kind": "scrap_assembly", "assembly_id": ctx["mk2_id"]},
+                    {
+                        "kind": "launch_transit",
+                        "assembly_id": tug_lbl,
+                        "destination_node": LLO_HUB,
+                        "kits": [ctx["cap_kit_id"], ctx["fab_kit_id"]],
+                        "tof_hours": float(plan["tof_hours"]),
+                        "transfer_mode": str(plan["transfer_mode"]),
+                    },
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            ctx["tli_tick"] = tick
+            self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_LLO_ARRIVAL", spec, ctx, tick)
+
+        elif state == "WAIT_LLO_ARRIVAL":
+            if tick < int(ctx.get("tli_tick", tick)) + 14:
+                return
+            key = f"{wf_id}:deploy_llo_capfab"
+            if not self.db.has_dispatched(key):
+                cap_asm = f"llo_return_cap_{tick}"
+                fab_asm = f"llo_fabricator_{tick}"
+                actions = [
+                    {"kind": "deploy_kit", "kit_id": ctx["cap_kit_id"], "label": cap_asm},
+                    {"kind": "bind_flight_software", "assembly_id": cap_asm, "phase": "atmospheric_reentry", "program_id": REENTRY_PROGRAM},
+                    {"kind": "bind_site_autonomy", "assembly_id": cap_asm, "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "deploy_kit", "kit_id": ctx["fab_kit_id"], "label": fab_asm},
+                    {"kind": "bind_site_autonomy", "assembly_id": fab_asm, "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "set_policy", "assembly_id": fab_asm, "recipe": "fabricate_parts", "enabled": True, "duty_cycle": 1.0},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
+            self.db.upsert_workflow(wf_id, wf["kind"], "COMPLETED", spec, ctx, tick)
+
+    # ------------------------------------------------------------------
+    # Loop 2: Lunar Surface Policy Rotation + Zero-Fuel Mass Driver Pipeline
+    # ------------------------------------------------------------------
+
+    async def _step_lunar_surface_ops(self, telem: Dict[str, Any]) -> None:
+        tick = int(telem["tick"])
+        rigs = [
+            a
+            for a in telem.get("assemblies", [])
+            if not a.get("in_transit")
+            and (str(a.get("node_id", "")) == LUNAR_SURFACE_SITE or str(a.get("node_id", "")).startswith("site:moon:"))
+            and "tug" not in str(a.get("label", "")).lower()
+            and any(tok in str(a.get("label", "")).lower() for tok in ("isru", "lunar_miner", "south_pole"))
+        ]
+        if not rigs:
+            return
+
+        # Rotate extract_target + processor recipe every 6 ticks for balanced Biopharma + TEI propellant feedstock
+        # Cycle: (water_ice, electrolyze_ice) -> (rare_earths, refine_rare_earths) -> (regolith, smelt_regolith)
+        rotation = [
+            ("water_ice", "electrolyze_ice"),
+            ("rare_earths", "refine_rare_earths"),
+            ("water_ice", "refine_rare_earths"),
+            ("regolith", "smelt_regolith"),
+        ]
+        if tick - self._last_surface_policy_tick >= 6:
+            phase_idx = (tick // 6) % len(rotation)
+            extract_t, recipe = rotation[phase_idx]
+            actions = [
+                {
+                    "kind": "set_policy",
+                    "assembly_id": str(rig["assembly_id"]),
+                    "extract_target": extract_t,
+                    "recipe": recipe,
+                    "enabled": True,
+                    "duty_cycle": 1.0,
+                }
+                for rig in rigs
+            ]
+            key = f"lunar:surface-policy:{tick // 6}"
+            if not self.db.has_dispatched(key):
+                await self.client.dispatch_actions(key, actions, workflow_id="lunar-surface", current_tick=tick)
+                self._last_surface_policy_tick = tick
+                self.db.kv_set("lunar_last_surface_policy_tick", tick)
+
+        # Fire zero-propellant mass driver pods to llo_depot every 5 ticks when rig power is healthy
+        if tick - self._last_mass_driver_tick >= 5:
+            md_actions: List[Dict[str, Any]] = []
+            # Cycle bulk feedstock pods so LLO receives water_ice, refined_rare, silicon, metals, lox, lh2
+            pod_cycle = [
+                {"water_ice": 6.0},
+                {"refined_rare": 2.0},
+                {"silicon": 2.0},
+                {"lox": 4.7, "lh2": 0.8},
+                {"metals": 4.0},
+            ]
+            cargo_pod = pod_cycle[(tick // 5) % len(pod_cycle)]
+            for rig in rigs:
+                pwr_ok = float(rig.get("power_ratio", 1.0) or 0.0) >= 0.70 and float(rig.get("battery_kwh", 500.0) or 0.0) >= 350.0
+                if pwr_ok:
+                    md_actions.append({
+                        "kind": "fire_mass_driver",
+                        "assembly_id": str(rig["assembly_id"]),
+                        "destination_node": LLO_HUB,
+                        "cargo": cargo_pod,
+                    })
+            if md_actions:
+                key = f"lunar:mass-driver:{tick // 5}"
+                if not self.db.has_dispatched(key):
+                    await self.client.dispatch_actions(key, md_actions, workflow_id="lunar-mass-driver", current_tick=tick)
+                    self._last_mass_driver_tick = tick
+                    self.db.kv_set("lunar_last_mass_driver_tick", tick)
+
+    # ------------------------------------------------------------------
+    # Loop 3: LLO Zero-G Biopharma Synthesis, $0-Cash Capsule Fab & Direct Lunar Return
+    # ------------------------------------------------------------------
+
+    async def _step_llo_biopharma_and_return(self, telem: Dict[str, Any]) -> None:
+        tick = int(telem["tick"])
+        home_pad = str(telem.get("home_spaceport_id", "earth_mojave") or "earth_mojave")
+        shipyards = self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("shipyard", "biopharma_foundry"))
+        fabricators = self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("fabricator",))
+        capsules = self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("return_cap", "biopharma_cap", "llo_cap"))
+
+        # 1. Keep LLO shipyards on zero_g_biopharma (or zblan_optical_fiber if water_ice scarce) and fabricators alternating parts/avionics
+        if tick - self._last_llo_policy_tick >= 10 and (shipyards or fabricators):
+            bio_recipe = "zblan_optical_fiber" if tick < self._water_ice_scarce_until_tick else "zero_g_biopharma"
+            fab_recipe = "fabricate_parts" if ((tick // 10) % 2 == 0) else "fabricate_avionics"
+            actions: List[Dict[str, Any]] = []
+            for sy in shipyards:
+                actions.append({
+                    "kind": "set_policy",
+                    "assembly_id": str(sy["assembly_id"]),
+                    "recipe": bio_recipe,
+                    "enabled": True,
+                    "duty_cycle": 1.48 if self.config.enable_site_overclock else 1.0,
+                })
+            for fb in fabricators:
+                actions.append({
+                    "kind": "set_policy",
+                    "assembly_id": str(fb["assembly_id"]),
+                    "recipe": fab_recipe,
+                    "enabled": True,
+                    "duty_cycle": 1.0,
+                })
+            key = f"lunar:llo-policy:{tick // 10}"
+            if actions and not self.db.has_dispatched(key):
+                await self.client.dispatch_actions(key, actions, workflow_id="lunar-llo-ops", current_tick=tick)
+                self._last_llo_policy_tick = tick
+                self.db.kv_set("lunar_last_llo_policy_tick", tick)
+
+        # 2. Fabricate $0-cash bp_lunar_return_capsule_v1 at llo_shipyard_1 whenever < 2 capsules sit ready at LLO
+        if shipyards and fabricators and len(capsules) < 2 and tick - self._last_capsule_fab_tick >= 16:
+            cap_lbl = f"llo_return_cap_{tick}"
+            key = f"lunar:llo-fab-cap:{tick // 16}"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {
+                        "kind": "build_assembly",
+                        "blueprint_id": LUNAR_CAPSULE_BLUEPRINT,
+                        "node_id": LLO_HUB,
+                        "use_local_fabrication": True,
+                        "label": cap_lbl,
+                        "packed": False,
+                        "insured": False,
+                    },
+                    {"kind": "bind_flight_software", "assembly_id": cap_lbl, "phase": "atmospheric_reentry", "program_id": REENTRY_PROGRAM},
+                    {"kind": "bind_site_autonomy", "assembly_id": cap_lbl, "program_id": SITE_FDIR_PROGRAM},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id="lunar-llo-fab", current_tick=tick)
+                self._last_capsule_fab_tick = tick
+                self.db.kv_set("lunar_last_capsule_fab_tick", tick)
+
+        # 3. Dispatch Direct Lunar Return capsule every 17 ticks (0.45 t/t * 17t = 7.65t biopharma = $1.7M/drop!)
+        if capsules and tick - self._last_capsule_launch_tick >= 17:
+            cap = capsules[0]
+            cap_id = str(cap["assembly_id"])
+            tei_plan = solve_cislunar_transfer(LLO_HUB, home_pad, tick)
+            export_comm = "zblan_fiber" if tick < self._water_ice_scarce_until_tick else "zero_g_biopharma"
+            key = f"lunar:llo-return:{tick // 17}"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {"kind": "bind_flight_software", "assembly_id": cap_id, "phase": "atmospheric_reentry", "program_id": REENTRY_PROGRAM},
+                    {"kind": "refuel_assembly", "assembly_id": cap_id, "lox_tonnes": 4.71, "lh2_tonnes": 0.79},
+                    {
+                        "kind": "launch_transit",
+                        "assembly_id": cap_id,
+                        "destination_node": home_pad,
+                        "cargo": {export_comm: LUNAR_CAPSULE_PAYLOAD_T},
+                        "tof_hours": float(tei_plan["tof_hours"]),
+                        "transfer_mode": str(tei_plan["transfer_mode"]),
+                        "entry_fpa_deg": LUNAR_REENTRY_FPA_DEG,
+                    },
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id="lunar-return", current_tick=tick)
+                self._last_capsule_launch_tick = tick
+                self.db.kv_set("lunar_last_capsule_launch_tick", tick)
+
+    # ------------------------------------------------------------------
+    # Loop 4: Earth Drip-Sell of Landed Zero-G Biopharma / ZBLAN
+    # ------------------------------------------------------------------
+
+    async def _step_earth_export_sell(self, telem: Dict[str, Any], receipts: List[Dict[str, Any]]) -> None:
+        tick = int(telem["tick"])
+        home_pad = str(telem.get("home_spaceport_id", "earth_mojave") or "earth_mojave")
+        landed_caps = self._find_assemblies(telem, node_id=home_pad, label_tokens=("return_cap", "llo_cap"))
+        if not landed_caps or tick - self._last_sell_tick < 4:
+            return
+
+        key = f"lunar:earth-sell:{tick // 4}"
+        if not self.db.has_dispatched(key):
+            actions: List[Dict[str, Any]] = [
+                {"kind": "spot_trade", "node_id": home_pad, "commodity": "zero_g_biopharma", "delta_tonnes": -LUNAR_CAPSULE_PAYLOAD_T},
+                {"kind": "spot_trade", "node_id": home_pad, "commodity": "zblan_fiber", "delta_tonnes": -LUNAR_CAPSULE_PAYLOAD_T},
+            ]
+            for cap in landed_caps:
+                actions.append({"kind": "scrap_assembly", "assembly_id": str(cap["assembly_id"])})
+            await self.client.dispatch_actions(key, actions, workflow_id="lunar-earth-sell", current_tick=tick)
+            self._last_sell_tick = tick
+            self._capsules_returned += len(landed_caps)
+            self.db.kv_set("lunar_last_sell_tick", tick)
+            self.db.kv_set("lunar_capsules_returned", self._capsules_returned)
+            self.db.log_agent_decision(
+                tick,
+                "lunar_biopharma",
+                "biopharma_capsule_sold",
+                f"Sold returned Lunar Biopharma/ZBLAN lot from {len(landed_caps)} landed capsule(s) at {home_pad}!",
+                {"capsules_returned_total": self._capsules_returned},
+            )
+
+    def status_snapshot(self, telem: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        active_wfs = [
+            w
+            for w in self.db.list_workflows(active_only=True)
+            if w["kind"] in ("auto_lunar_isru_bootstrap", "auto_llo_fuel_contingency", "auto_llo_capsule_bootstrap")
+        ]
+        return {
+            "active": True,
+            "llo_shipyard_live": self._has_llo_shipyard(telem) if telem else False,
+            "lunar_isru_live": self._has_lunar_isru(telem) if telem else False,
+            "llo_fabricator_live": self._has_llo_fabricator(telem) if telem else False,
+            "active_workflows": [{"id": w["workflow_id"], "kind": w["kind"], "state": w["state"]} for w in active_wfs],
+            "mass_driver_shots": self._mass_driver_shots,
+            "capsules_returned": self._capsules_returned,
+            "reentry_fpa_deg": LUNAR_REENTRY_FPA_DEG,
+        }

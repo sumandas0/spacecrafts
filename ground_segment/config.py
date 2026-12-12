@@ -18,6 +18,7 @@ class GroundConfig:
     source_header: str = "daemon"
     dry_run: bool = False
     anthropic_api_key: str = ""
+    anthropic_model: str = "claude-fable-5-2"
     durable_api_key: str = ""
     azure_resource_group: str = "hack-rg"
     azure_client_id: str = ""
@@ -44,6 +45,7 @@ class GroundConfig:
             dashboard_port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             dry_run=os.environ.get("DRY_RUN", "false").lower() in ("1", "true", "yes"),
             anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
+            anthropic_model=os.environ.get("ANTHROPIC_MODEL", "claude-fable-5-2"),
             durable_api_key=os.environ.get("DURABLE_API_KEY", ""),
             azure_resource_group=os.environ.get("AZURE_RESOURCE_GROUP", "hack-rg"),
             azure_client_id=os.environ.get("AZURE_CLIENT_ID", ""),

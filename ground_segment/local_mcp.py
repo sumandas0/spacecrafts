@@ -33,6 +33,7 @@ class LocalSwarmQueryTools:
     def get_company_overview(self) -> Dict[str, Any]:
         epoch, last_seq, last_tick = self.db.get_cursor()
         telem = self.db.latest_telemetry()
+        debris_status = self.get_debris_status(current_tick=last_tick)
         return {
             "stream_epoch": epoch,
             "last_seq": last_seq,
@@ -41,6 +42,77 @@ class LocalSwarmQueryTools:
             "packet_counts": self.db.packet_counts(),
             "active_workflows": self.db.list_workflows(active_only=True),
             "day0_plan": self.db.kv_get("day0_plan"),
+            "debris": debris_status,
+            "engineering": self.get_engineering_status(),
+            "postmortem_guardrails": self.get_postmortem_guardrails(),
+        }
+
+    def get_postmortem_guardrails(self) -> Dict[str, Any]:
+        """Return live replay-validated post-mortem guardrail evaluations ($0 DSN)."""
+        status = self.db.kv_get("postmortem_guardrails")
+        if isinstance(status, dict):
+            return status
+        return {
+            "active": False,
+            "tick": 0,
+            "rules_evaluated": 0,
+            "firing": [],
+            "firing_count": 0,
+            "critical_count": 0,
+            "warning_count": 0,
+            "quarantine_expansion": False,
+            "throttle_alert": False,
+            "concentrated_nodes": [],
+            "blocked_nodes": [],
+        }
+
+    def get_engineering_status(self) -> Dict[str, Any]:
+        """Return live Engineering & Repair Swarm telemetry, spares burn-rates & active resupplies ($0 DSN)."""
+        status = self.db.kv_get("engineering_swarm_status")
+        if isinstance(status, dict):
+            return status
+        return {
+            "active": False,
+            "tick": 0,
+            "fleet_total": 0,
+            "off_earth_total": 0,
+            "min_health": 1.0,
+            "degraded_count": 0,
+            "critical_count": 0,
+            "total_repairs_completed": 0,
+            "total_parts_consumed_t": 0.0,
+            "total_wrecks_scrapped": 0,
+            "throttled_assets": [],
+            "active_resupplies": [],
+            "nodes": [],
+        }
+
+    def get_debris_status(self, current_tick: int = 0) -> Dict[str, Any]:
+        """Return live per-node orbital debris & conjunction avoidance intelligence ($0 DSN)."""
+        if current_tick <= 0:
+            _, _, current_tick = self.db.get_cursor()
+        nodes = self.db.get_node_debris_states(current_tick=current_tick)
+        if not nodes and not self.db.kv_get("debris_state_backfilled", False):
+            # One-time auto-populate if DB already had historical events before migration
+            ev_cnt = self.db.conn.execute("SELECT COUNT(*) FROM company_events").fetchone()[0]
+            if ev_cnt > 0:
+                nodes = self.db.rebuild_debris_state_from_events(current_tick=current_tick)
+            else:
+                self.db.kv_set("debris_state_backfilled", True)
+        recent_rows = self.db.conn.execute(
+            """SELECT tick, severity, category, message FROM company_events
+               WHERE category = 'impact' OR LOWER(message) LIKE '%debris%' OR LOWER(message) LIKE '%conjunction%'
+               ORDER BY tick DESC, seq DESC LIMIT 15"""
+        ).fetchall()
+        node_list = list(nodes.values())
+        return {
+            "nodes": node_list,
+            "critical_nodes": [n["node_id"] for n in node_list if n["risk_level"] == "KESSLER_CRITICAL"],
+            "high_risk_nodes": [n["node_id"] for n in node_list if n["risk_level"] in ("HIGH", "KESSLER_CRITICAL")],
+            "total_estimated_debris_t": round(sum(float(n["estimated_debris_t"]) for n in node_list), 2),
+            "total_conjunctions_avoided": sum(int(n["conjunction_count"]) for n in node_list),
+            "total_collisions": sum(int(n["collision_count"]) for n in node_list),
+            "recent_events": [dict(r) for r in recent_rows],
         }
 
     def get_failed_flight_traces(self, limit: int = 5) -> List[Dict[str, Any]]:

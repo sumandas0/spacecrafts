@@ -7,10 +7,15 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .advisors.postmortem import DEFAULT_LIVE_GUARDRAILS, evaluate_live_rules
+from .board import TechnocratBoard
 from .catalog_compiler import CatalogCompiler
 from .client import SpaceRaceClient
+from .commerce import CommerceDesk
 from .config import ROOT_DIR, GroundConfig
-from .db import GroundDB
+from .db import GroundDB, parse_assembly_comms_health
+from .explorator import ExploratorGuild
+from .mechanics import EngineeringRepairSwarm
 
 log = logging.getLogger("spacerace.fast_loop")
 
@@ -29,6 +34,19 @@ class DeterministicFastLoop:
         self._last_processed_tick: int = -1
         self._last_receipt_seq: int = 0
         self.day0_plan: Optional[Dict[str, Any]] = None
+        self.commerce = CommerceDesk(config, db, client)
+        self.explorator = ExploratorGuild(config, db, client)
+        self.board = TechnocratBoard(config, db)
+        self.mechanics = EngineeringRepairSwarm(
+            config, db, client, load_site_fdir_source=self._load_site_fdir_source
+        )
+        self._compiler: Optional[CatalogCompiler] = None
+        self._last_pm_log_tick: int = -100
+        self._last_pm_sig: str = ""
+
+    @property
+    def _nodes_without_robotic_repair(self) -> Dict[str, int]:
+        return self.mechanics.nodes_without_robotic_repair
 
     def stop(self) -> None:
         self._stop.set()
@@ -85,29 +103,44 @@ class DeterministicFastLoop:
             "modules": len(cat.get("modules", [])),
         })
         home_id = str(who.get("home_spaceport_id", "earth_cape_canaveral"))
+        cur_tick = int(who.get("tick", 0))
+        # Backfill node_debris_state once from persisted company_events if empty (e.g. mid-match resume)
+        if not self.db.get_node_debris_states(cur_tick) and not self.db.kv_get("debris_state_backfilled", False):
+            self.db.rebuild_debris_state_from_events(current_tick=cur_tick)
+        debris_states = self.db.get_node_debris_states(cur_tick)
         compiler = CatalogCompiler(cat, home_id)
-        self.day0_plan = compiler.compile_day0_plan()
+        self._compiler = compiler
+        self.day0_plan = compiler.compile_day0_plan(debris_by_node=debris_states, current_tick=cur_tick)
         self.db.kv_set("day0_plan", self.day0_plan)
 
-        # Register initial loaded Flight #1 workflow if not already present
+        # Register initial loaded Flight #1 workflow if not already present.
+        # On Azure cutover / mid-match restarts (tick > 25 or revenue/off-Earth assets live),
+        # mark Day-0 bootstrap workflows COMPLETED immediately so we never re-buy starter fuel
+        # or build a duplicate antipodal pad!
+        already_bootstrapped = (
+            cur_tick > 25
+            or float(who.get("orbital_compute_revenue_usd", 0.0)) > 0.0
+            or float(who.get("beamed_power_revenue_usd", 0.0)) > 0.0
+            or float(who.get("physical_off_earth_assets_value", 0.0)) > 0.0
+        )
         existing = {w["workflow_id"] for w in self.db.list_workflows()}
         if "wf-boot-flight1" not in existing:
             self.db.upsert_workflow(
                 workflow_id="wf-boot-flight1",
                 kind="loaded_first_orbit",
-                state="UPLOAD_SOFTWARE",
+                state="COMPLETED" if already_bootstrapped else "UPLOAD_SOFTWARE",
                 spec=self.day0_plan,
-                context={"company_id": who.get("company_id")},
-                tick=int(who.get("tick", 0)),
+                context={"company_id": who.get("company_id"), "resumed_mid_match": already_bootstrapped},
+                tick=cur_tick,
             )
         if "wf-antipodal-dish" not in existing and self.day0_plan.get("antipodal_secondary_pad"):
             self.db.upsert_workflow(
                 workflow_id="wf-antipodal-dish",
                 kind="antipodal_pad_and_dish",
-                state="AWAITING_ORBIT_CREDIT",
+                state="COMPLETED" if already_bootstrapped else "AWAITING_ORBIT_CREDIT",
                 spec={"target_spaceport": self.day0_plan["antipodal_secondary_pad"]},
-                context={},
-                tick=int(who.get("tick", 0)),
+                context={"resumed_mid_match": already_bootstrapped},
+                tick=cur_tick,
             )
         log.info(
             "Bootstrapped Day-0 plan: home=%s -> shell=%s (az=%.2f), antipodal=%s",
@@ -127,24 +160,120 @@ class DeterministicFastLoop:
             return
         self._last_processed_tick = tick
 
-        # 1. Process newly arrived verified receipts
-        new_receipts = self.db.recent_receipts(since_seq=self._last_receipt_seq, limit=100)
-        for rec in new_receipts:
-            self._last_receipt_seq = max(self._last_receipt_seq, int(rec["seq"]))
-            if not rec["ok"]:
-                log.warning("Action receipt FAILED at tick %d: %s", rec["tick"], rec["summary"])
+        # 1. Process all newly arrived verified receipts (drain fully across restarts)
+        new_receipts: List[Dict[str, Any]] = []
+        while True:
+            page = self.db.recent_receipts(since_seq=self._last_receipt_seq, limit=200)
+            if not page:
+                break
+            new_receipts.extend(page)
+            for rec in page:
+                self._last_receipt_seq = max(self._last_receipt_seq, int(rec["seq"]))
+                if not rec["ok"]:
+                    summary = str(rec["summary"])
+                    log.warning("Action receipt FAILED at tick %d: %s", rec["tick"], summary)
+            if len(page) < 200:
+                break
+        if new_receipts:
+            self.mechanics.ingest_receipts(new_receipts, current_tick=tick)
 
         # Observe-only DRY_RUN mode: ingest 100% of WS packets from Tick 1 without mutating workflows
         # or burning idempotency keys before live HITL verification completes!
         if self.config.dry_run:
             return
 
-        # 2. Advance active workflows deterministically
+        # 1.25 Evaluate replay-tested Post-Mortem Guardrails ($0, deterministic, <1 ms)
+        pm_report: Optional[Dict[str, Any]] = None
+        if tick > 25:
+            pm_report = self._evaluate_postmortem_guardrails(telem)
+
+        # 1.5 P0 Engineering & Repair Swarm Reflex (<50 ms, $0 LLM): priority repairs, wreck-scrap & thermal guard
+        await self.mechanics.step_p0_reflex(telem, postmortem_report=pm_report)
+
+        # 2. Advance active Day-0 workflows deterministically
         for wf in self.db.list_workflows(active_only=True):
             if wf["kind"] == "loaded_first_orbit":
                 await self._advance_first_orbit(wf, telem, new_receipts)
             elif wf["kind"] == "antipodal_pad_and_dish":
                 await self._advance_antipodal_pad(wf, telem, new_receipts)
+
+        # 3. Layer 4 Engineering Ops, Commerce, Technocrat Board & Guilds (active once past Day-0 bootstrap)
+        if tick > 25:
+            # Always run Engineering Swarm ops (continuous FDIR auto-binding, fabricate_parts & spares shuttles)
+            # even when expansion is quarantined by the Board or Post-Mortem Guardrails!
+            await self.mechanics.step_engineering_ops(telem, new_receipts)
+            commerce_summary = await self.commerce.step(telem)
+            decree = await self.board.step(telem, commerce_summary, postmortem_report=pm_report)
+            quarantined = bool(
+                (decree and decree.get("quarantine_expansion"))
+                or (pm_report and pm_report.get("quarantine_expansion"))
+            )
+            if not quarantined:
+                await self.explorator.step(telem, new_receipts, self.commerce.macro_rankings)
+
+    def _evaluate_postmortem_guardrails(self, telem: Dict[str, Any]) -> Dict[str, Any]:
+        """Run replay-validated post-mortem rules against live GroundDB telemetry and recent receipts ($0)."""
+        tick = int(telem["tick"])
+        failed_rows = self.db.conn.execute(
+            "SELECT summary FROM action_receipts WHERE ok = 0 AND tick BETWEEN ? AND ?",
+            (tick - 15, tick),
+        ).fetchall()
+        failed_summaries = [str(r["summary"]) for r in failed_rows]
+
+        debris_states = self.db.get_node_debris_states(current_tick=tick)
+        risk_map: Dict[str, float] = {}
+        for nid, st in debris_states.items():
+            lvl = str(st.get("risk_level", "LOW"))
+            deb_t = float(st.get("estimated_debris_t", 0.0) or 0.0)
+            if lvl == "KESSLER_CRITICAL":
+                risk_map[nid] = 100.0
+            elif lvl == "HIGH":
+                risk_map[nid] = max(60.0, min(100.0, deb_t * 3.0))
+            elif lvl == "ELEVATED":
+                risk_map[nid] = max(25.0, min(100.0, deb_t * 2.5))
+            else:
+                risk_map[nid] = min(100.0, deb_t * 2.5)
+
+        rules = list(DEFAULT_LIVE_GUARDRAILS)
+        extra_adopted = self.db.kv_get("adopted_postmortem_rules", [])
+        if isinstance(extra_adopted, list):
+            rules.extend(r for r in extra_adopted if isinstance(r, dict))
+
+        report = evaluate_live_rules(
+            telem,
+            failed_summaries,
+            node_risk=risk_map,
+            rules=rules,
+            fortress_floor_usd=self.config.fortress_reserve_usd,
+        )
+        self.db.kv_set("postmortem_guardrails", report)
+
+        if report["firing"]:
+            sig = ",".join(sorted(str(f["id"]) for f in report["firing"]))
+            if sig != self._last_pm_sig or (tick - self._last_pm_log_tick >= 20):
+                self._last_pm_sig = sig
+                self._last_pm_log_tick = tick
+                top_titles = "; ".join(f"{f['id']}={f['value']}" for f in report["firing"][:4])
+                self.db.log_agent_decision(
+                    tick,
+                    "postmortem_guard",
+                    "rule_trip",
+                    f"{report['firing_count']} guardrail(s) firing (quarantine={report['quarantine_expansion']}): {top_titles}",
+                    {"firing": report["firing"][:6], "blocked_nodes": report["blocked_nodes"]},
+                )
+        return report
+
+    async def _maybe_upgrade_fleet_site_fdir(self, telem: Dict[str, Any]) -> None:
+        """Backward-compatible hook delegating to EngineeringRepairSwarm continuous FDIR guardian."""
+        await self.mechanics._ensure_fleet_fdir_bound(telem)
+
+    def build_site_fdir_upgrade_actions(
+        self,
+        assemblies: List[Dict[str, Any]],
+        program_name: str = "site_fdir_debris_v2",
+    ) -> List[Dict[str, Any]]:
+        """Build an atomic upload + rebind batch pushing upgraded debris-avoidance step_site to orbital assets."""
+        return self.mechanics.build_site_fdir_upgrade_actions(assemblies, program_name=program_name)
 
     async def _advance_first_orbit(
         self, wf: Dict[str, Any], telem: Dict[str, Any], receipts: List[Dict[str, Any]]
@@ -246,7 +375,26 @@ class DeterministicFastLoop:
                 return
             key = "wf-boot-flight1:launch-v1"
             if not self.db.has_dispatched(key):
-                sh = spec["flight1_shell"]
+                sh = dict(spec["flight1_shell"])
+                # Debris-avoidance pre-launch check: reroute away from KESSLER_CRITICAL shells if cleaner shell reachable
+                debris_states = self.db.get_node_debris_states(current_tick=tick)
+                target_risk = debris_states.get(sh["shell_id"])
+                if target_risk and target_risk.get("avoid_new_deployments") and self._compiler is not None:
+                    rerouted = self._compiler.best_initial_shell_and_azimuth(
+                        debris_by_node=debris_states, current_tick=tick
+                    )
+                    if rerouted["shell_id"] != sh["shell_id"]:
+                        old_shell = sh["shell_id"]
+                        sh = rerouted
+                        spec = dict(spec)
+                        spec["flight1_shell"] = sh
+                        self.db.log_agent_decision(
+                            tick,
+                            "fast_loop",
+                            "debris_reroute",
+                            f"Rerouted launch from KESSLER_CRITICAL {old_shell} ({target_risk['estimated_debris_t']:.1f}t debris) -> clean shell {sh['shell_id']} (az={sh['launch_azimuth_deg']} deg)",
+                            {"from_shell": old_shell, "to_shell": sh["shell_id"]},
+                        )
                 actions = [
                     {
                         "kind": "launch_transit",
@@ -333,8 +481,8 @@ class DeterministicFastLoop:
                             "kind": "set_earth_pad_tariff",
                             "spaceport_id": sp_id,
                             "public_access": True,
-                            "launch_fee_usd": 18_000.0,
-                            "dish_peering_fee_usd": 180.0,
+                            "launch_fee_usd": 4_500.0,
+                            "dish_peering_fee_usd": 45.0,
                         }
                     ]
                     await self.client.dispatch_actions(key, actions, workflow_id=wf["workflow_id"], current_tick=tick)

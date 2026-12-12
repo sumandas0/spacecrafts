@@ -114,4 +114,4 @@ def test_site_fdir_overclock_defaults_safe_until_enabled() -> None:
     cmd_default = vm.call(telem, {})
     assert cmd_default["duty_cycle"] <= 1.0
     cmd_enabled = vm.call(telem, {"allow_overclock": True})
-    assert cmd_enabled["duty_cycle"] == 1.38
+    assert cmd_enabled["duty_cycle"] == 1.48
