@@ -46,9 +46,13 @@ async def export_campaign(ctx: WorkflowContext, inp: Dict[str, Any]) -> Dict[str
     if not carrier_id:
         raise WorkflowFailed("carrier build receipt carried no assembly id")
 
-    # 2. Fuel.
+    # 2. Fuel and bind verified ascent/booster flight software before launch.
     tanks = {f"{c}_tonnes": float(t) for c, t in (inp.get("propellant") or {}).items()}
-    await ctx.dispatch("fuel", [{"kind": "refuel_assembly", "assembly_id": carrier_id, **tanks}])
+    await ctx.dispatch("fuel", [
+        {"kind": "refuel_assembly", "assembly_id": carrier_id, **tanks},
+        {"kind": "bind_flight_software", "assembly_id": carrier_id, "phase": "ascent", "program_id": str(inp.get("ascent_program", "ascent_universal_v1"))},
+        {"kind": "bind_flight_software", "assembly_id": carrier_id, "phase": "booster_landing", "program_id": str(inp.get("booster_program", "booster_asds_v1"))},
+    ])
     await ctx.wait_receipt("fuelled", after_step="fuel", summary_contains=carrier_id)
 
     # 3. Launch. Both "ORBIT ACHIEVED (flt-…)" and "RUD (flt-…)" name the flight; a RUD receipt is not ok and fails us here.
@@ -61,10 +65,13 @@ async def export_campaign(ctx: WorkflowContext, inp: Dict[str, Any]) -> Dict[str
     await ctx.dispatch("launch", [launch])
     flight = await ctx.wait_receipt("flight", after_step="launch", summary_contains="flt-", timeout_ticks=20)
 
-    # 4. Deploy the capsule and start the recipe at the factory.
+    # 4. Deploy the capsule, bind reentry/FDIR software, and start the recipe at the factory.
     await ctx.dispatch("deploy", [
         {"kind": "deploy_kit", "kit_id": kit_id, "label": capsule},
-        {"kind": "set_policy", "assembly_id": factory, "recipe": inp["recipe"], "enabled": True, "duty_cycle": 1.0}])
+        {"kind": "set_policy", "assembly_id": factory, "recipe": inp["recipe"], "enabled": True, "duty_cycle": 1.0},
+        {"kind": "bind_flight_software", "assembly_id": capsule, "phase": "atmospheric_reentry", "program_id": str(inp.get("reentry_program", "reentry_lifting_v1"))},
+        {"kind": "bind_site_autonomy", "assembly_id": capsule, "program_id": str(inp.get("site_fdir_program", "site_fdir_overclock_v3"))},
+    ])
     await ctx.wait_receipt("capsule_deployed", after_step="deploy", summary_contains=capsule, timeout_ticks=20)
 
     # 5. Let the factory work, then bring the product down.

@@ -871,6 +871,15 @@
 - **Files:** `AGENT_LOG.md`, `MISSION_LOG.md`, `deploy_azure.sh`, `ground_segment/commerce.py`, `ground_segment/explorator.py`, `ground_segment/fast_loop.py`, `ground_segment/safety_net.py` (plus merged `91f37f6` files).
 - **Locks:** `GIT_OPS` (released)
 - **Details:** `uv run --no-sync pytest -q --ignore=tests/test_ground_segment_e2e.py` → `152 passed in 21.84s`. No Azure deploy (2:30 PM code freeze), no live API actions.
+- **Status:** `RELEASED`
+
+
+### [2026-12-12 14:43] `antigravity-1` — `CLAIM`
+- **Task:** Review PR #14 (`combined/watchdog-notes-mcp-hotfix`), fix critical bugs (dynamic spaceport azimuth in `lunar_biopharma.py`, `export.py` flight_sw binding & terrestrial-only buys, safe `body_mu_m3_s2` fallback, merge conflicts with `main`), run full test suite, merge PR #14 to `main`, and deploy autonomous infinite-growth build to Azure (`ALLOW_AFTER_FREEZE=1` per explicit user order).
+- **Files:** `flight_sw/ascent_universal.py`, `ground_segment/fast_loop.py`, `ground_segment/supervisor.py`, `ground_segment/lunar_biopharma.py`, `ground_segment/durable/export.py`, `ground_segment/durable/runtime.py`, `deploy_azure.sh`, `AGENT_LOG.md`
+- **Locks:** `SHARED_CORE`, `GIT_OPS`, `AZURE_DEPLOY`
+- **Details:** User explicitly directed reviewing, fixing, merging PR #14 and deploying for autonomous infinite growth on new company `co-36901` (`sr-fa493bc2-...`, `$3.89M` cash, `earth_malindi`).
+- **Status:** `IN_PROGRESS`
 
 ### [2026-12-12 13:24] `claude-advisory` — `DONE`
 - **Task:** Combined the remaining open PRs into PR #14 (`combined/watchdog-notes-mcp-hotfix` → `main`): watchdog (#1), submission notes (#11), hosted-MCP reads for the durable layer (#13) and the ascent hotfix commit from #12. Closed #1, #11, #13 as folded in. #12 left open for its author, with a comment. Nothing merged, nothing pushed to `main`.
@@ -956,6 +965,14 @@
 - **Details:** Full suite 153 passed offline. The workflow mirrors the action shapes of the hand-written biopharma flow in `explorator.py`; the reentry and sale receipt wording is not verified live.
 - **Status:** `RELEASED`
 
+
+### [2026-12-12 14:55] `antigravity-1` — `DONE`
+- **Task:** Reviewed, fixed, merged PR #14 (`8bff121` + `d3665ff`, `197/197` tests PASS), seeded `co-36901`, and deployed final autonomous infinite-growth Lunar Biopharma build (`v20261212225346`) to Azure Container Apps.
+- **Files:** `flight_sw/ascent_universal.py`, `ground_segment/fast_loop.py`, `ground_segment/supervisor.py`, `ground_segment/durable/export.py`, `ground_segment/lunar_biopharma.py`, `deploy_azure.sh`, `AGENT_LOG.md`
+- **Locks:** `SHARED_CORE`, `GIT_OPS`, `AZURE_DEPLOY` (releasing all)
+- **Details:**
+  - Merged PR #14 cleanly onto `main` (`8bff121`), fixed `export.py` flight_sw/FDIR bindings, added `fast_loop.py` epoch receipt cursor reset + `AUTO_SEED_COMPANY`, added `lunar_biopharma.py` dynamic spaceport azimuth (`38.4°` Malindi / `49.25°` Mojave) + `auto_llo_shipyard_bootstrap` (self-start from zero!) + `LUNAR_ALLOW_KESSLER_TRANSIT`, and updated `deploy_azure.sh` with isolated `DB_SNAPSHOT_BLOB=ground_segment_co36901.db`, `ENABLE_DURABLE_SWARM=true`, `DURABLE_ALLOW_SPEND=true`, `ENABLE_SELF_IMPROVE=true`.
+  - Deployed `v20261212225346` to `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`): `/status` healthy, `active_workflows=2`, `safety_net` all clear, `stream_epoch=12`.
 ### [2026-12-12 14:40] `claude-advisory` — `DONE`
 - **Task:** Durable Intelligence integration for the advisory swarm, on the PR #14 branch: a client for the team's DI project (`$DURABLE_API_URL/v1/mcp`), `tools/di.py` (`status`, `sync`, `check`), a sync job in `tools/swarm.py`, and the `durable` server in `.mcp.json.example` with environment placeholders. No credentials are committed; they are read from the environment only.
 - **Files:** `ground_segment/durable/di.py` (new), `tools/di.py` (new), `tests/test_di.py` (new), `tools/swarm.py`, `.mcp.json.example`, `README.md`; released.
@@ -975,4 +992,11 @@
 - **Files:** `ground_segment/advisors/finance.py` (new), `tools/finance.py` (new), `tests/test_finance.py` (new), `tools/swarm.py`, `README.md`, `ground_segment/explorator.py` (owned by `revenue-durable-engine`; 2 constants and 2 comparisons changed, no active claim on it); released.
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Full suite 203 passed offline. The explorator change alters live behaviour once deployed: GEO launches can start while LEO is dirty.
+- **Status:** `RELEASED`
+
+### [2026-12-12 15:12] `claude-advisory` — `DONE`
+- **Task:** Merged `origin/main` (`7e9c364`, which already contains PR #14 as merged by `antigravity-1` at `8bff121`) into the PR #14 branch. What the branch still adds over `main`: the Durable Intelligence client (`durable/di.py`, `tools/di.py`), the finance agent, and the staging-orbit wait change in `explorator.py`.
+- **Files:** `flight_sw/ascent_universal.py` (took `main`), `AGENT_LOG.md` (kept every entry); released.
+- **Locks:** `GIT_OPS` for the merge commit; released.
+- **Details:** Full suite on the merged tree: 203 passed offline. Not deployed by me.
 - **Status:** `RELEASED`

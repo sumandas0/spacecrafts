@@ -235,12 +235,30 @@ class ExploratorGuild:
             round(power_rev_per_tick, 1),
         )
 
-    def _pick_clean_leo_hub(self) -> Tuple[str, float]:
-        """Lowest live collision risk of the two flight-proven Mojave LEO hubs under 15t debris (Gate 3 has the final say).
+    def _azimuth_for_hub(self, hub_id: str) -> float:
+        """Compute optimal launch azimuth into a LEO target hub from the active home spaceport."""
+        inc_map = {"leo_equatorial": 0.0, "leo_freeflyer": 28.5, "leo_return": 51.6}
+        target_inc = inc_map.get(hub_id, 28.5)
+        plan = self.db.kv_get("day0_plan", {}) or {}
+        sp = plan.get("home_spaceport") or {}
+        if "lat_deg" not in sp:
+            return 49.3 if hub_id == "leo_return" else 90.0
+        lat = float(sp.get("lat_deg", 35.059))
+        min_az = float(sp.get("min_azimuth_deg", 35.0))
+        max_az = float(sp.get("max_azimuth_deg", 185.0))
+        if abs(lat) >= target_inc:
+            return round(min(max_az, max(min_az, 90.0)), 2)
+        cos_lat = max(0.05, math.cos(math.radians(lat)))
+        sin_az = min(1.0, max(-1.0, math.cos(math.radians(target_inc)) / cos_lat))
+        az = math.degrees(math.asin(sin_az))
+        return round(min(max_az, max(min_az, az)), 2)
 
-        With no risk data yet this is the old order: leo_freeflyer (90 deg), then leo_return (49.3 deg).
-        """
-        hubs = [("leo_freeflyer", 90.0), ("leo_return", 49.3)]
+    def _pick_clean_leo_hub(self) -> Tuple[str, float]:
+        """Lowest live collision risk of the flight-proven LEO hubs under 15t debris (Gate 3 has the final say)."""
+        hubs = [
+            ("leo_freeflyer", self._azimuth_for_hub("leo_freeflyer")),
+            ("leo_return", self._azimuth_for_hub("leo_return")),
+        ]
         clean = [h for h in hubs if float(self._clean_orbit_debris.get(h[0], 0.0)) < 15.0]
         return min(clean or hubs[:1], key=lambda h: self._orbit_risk_pct.get(h[0], 0.0))
 
@@ -445,7 +463,7 @@ class ExploratorGuild:
         biopharma_price: float,
     ) -> bool:
         target_hub = "leo_freeflyer"
-        launch_az = 90.0
+        launch_az = self._azimuth_for_hub(target_hub)
         assemblies = telem.get("assemblies", [])
         has_foundry = any(
             ("biopharma_foundry" in str(a.get("label", "")).lower())
@@ -836,7 +854,7 @@ class ExploratorGuild:
                 "home_pad": home_pad,
                 "leo_hub": leo_hub,
                 "geo_hub": geo_hub,
-                "launch_az_deg": 90.0,
+                "launch_az_deg": self._azimuth_for_hub("leo_freeflyer"),
                 "tug_bp": GEO_TUG_BP,
                 "sat_bp": GEO_POWER_SAT_BP,
                 "depart_tick": int(win["depart_tick"]),
