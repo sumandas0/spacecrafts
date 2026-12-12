@@ -514,3 +514,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Full suite 148 passed offline. With no flag set the supervisor is unchanged.
 - **Status:** `RELEASED`
+
+### [2026-12-12 14:14] `claude-advisory` — `DONE`
+- **Task:** Income target in the bets agent: `tools/advise.py bets --target-usd-per-tick 15000` (default) shows the gap to the target and the volume each market would need to close it. Advisory only.
+- **Files:** `ground_segment/advisors/frontier.py`, `tools/advise.py`, `tests/test_history.py`, on the PR #14 branch; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 149 passed offline.
+- **Status:** `RELEASED`

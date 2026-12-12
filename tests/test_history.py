@@ -378,3 +378,14 @@ def test_sampler_survives_a_failing_feed_and_a_rollback(tmp_path) -> None:
         assert asyncio.run(sampler.sample_once()) == 60
     finally:
         store.close()
+
+
+def test_units_needed_to_hit_an_income_target() -> None:
+    from ground_segment.advisors import frontier
+
+    empty = frontier.OpenMarket("zero_g_manufacturing", 175_000.0, 175_000.0, 0.0, 133.0, 0.0)
+    q = frontier.units_for_revenue(empty, 15_000.0)
+    assert q == pytest.approx(0.0858, abs=0.0005) and empty.revenue_per_tick(q) == pytest.approx(15_000.0, rel=1e-6)
+    full = frontier.OpenMarket("orbital_compute", 83.0, 620.0, 1066.0, 107.0, 0.0)
+    assert frontier.units_for_revenue(full, 15_000.0) > 100 * q        # a saturated market needs far more volume
+    assert frontier.units_for_revenue(full, 1e9) is None and frontier.units_for_revenue(empty, 0.0) == 0.0
