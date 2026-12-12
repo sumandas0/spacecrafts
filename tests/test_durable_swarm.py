@@ -205,3 +205,123 @@ def test_checkpoint_round_trip(tmp_path):
     assert restore_if_missing(str(fresh), str(share))
     assert sqlite3.connect(str(fresh)).execute("SELECT x FROM t").fetchone()[0] == 42
     assert not restore_if_missing(str(fresh), str(share))  # never overwrites a live DB
+
+
+# ---- review fixes: receipt matching, restart window, bounded retries ---------------------------
+
+async def test_receipt_from_an_earlier_step_cannot_confirm_a_later_one(tmp_path):
+    db, client = _db(tmp_path), FakeClient()
+    eng = _engine(db, client)
+    eng.start("wf-r", "launch_campaign", CAMPAIGN, tick=100)
+    await eng.tick(100, CLEAR)
+    _receipt(db, 101, "built mk2_auto_9 at earth_mojave", "asm-77")
+    await eng.tick(101, CLEAR)
+    # The refuel receipt lands on the very tick the launch is sent, and it names the same assembly.
+    _receipt(db, 102, "refueled asm-77")
+    await eng.tick(102, CLEAR)
+    assert client.sent[-1] == "wf-r:launch"
+    r = await eng.tick(103, CLEAR)
+    assert "launch_receipt" in r.suspended["wf-r"]     # the refuel receipt did not count as the launch
+    _receipt(db, 104, "asm-77 launched to leo_freeflyer")
+    assert (await eng.tick(104, CLEAR)).completed == ["wf-r"]
+
+
+async def test_a_long_guard_block_does_not_time_out_the_receipt_wait(tmp_path):
+    db, client = _db(tmp_path), FakeClient()
+    eng = _engine(db, client)
+    eng.start("wf-b", "debt_sweep", {"amount": 1}, tick=1)
+    for tick in range(1, 20):                          # blocked for longer than the 12-tick receipt timeout
+        client.block_next = True
+        await eng.tick(tick, CLEAR)
+    await eng.tick(20, CLEAR)                          # finally sent
+    assert client.sent == ["wf-b:repay"]
+    r = await eng.tick(21, CLEAR)
+    assert r.failed == [] and "wf-b" in r.suspended    # the clock starts at the send, not the first attempt
+
+
+async def test_restore_from_an_older_checkpoint_does_not_pay_twice(tmp_path):
+    import shutil
+
+    db, client = _db(tmp_path), FakeClient()
+    eng = _engine(db, client)
+    alloc = CapitalAllocator(eng)
+    t = Treasury(cash_usd=3_000_000, debt_usd=0, fortress_usd=1_000_000)
+    bid = Bid("explorator", "geo_beamer", "launch_campaign", CAMPAIGN, 400_000, roi_per_tick=9_000)
+    db.conn.commit()
+    shutil.copyfile(tmp_path / "g.db", tmp_path / "old.db")          # the last snapshot: taken before the grant
+
+    alloc.post(bid, tick=50)
+    assert alloc.allocate(50, t)["granted"] == ["explorator:geo_beamer"]
+    await eng.tick(50, CLEAR)
+    assert client.sent == ["wf:explorator:geo_beamer:a1:build"]
+    assert eng.get("wf:explorator:geo_beamer:a1")["deadline_tick"] == 50 + bid.deadline_ticks
+
+    # The container restarts on the old snapshot. The stream backfill restores the build receipt.
+    old = GroundDB(str(tmp_path / "old.db"))
+    eng2 = _engine(old, client)
+    alloc2 = CapitalAllocator(eng2)
+    _receipt(old, 51, "built mk2_auto_9 at earth_mojave", "asm-77")
+    alloc2.post(bid, tick=53)
+    assert alloc2.allocate(53, t)["granted"] == ["explorator:geo_beamer"]
+    await eng2.tick(53, CLEAR)
+    builds = [k for k in client.sent if k.endswith(":build")]
+    assert builds == ["wf:explorator:geo_beamer:a1:build"]           # same id, same key: the server deduplicated it
+    await eng2.tick(54, CLEAR)
+    assert client.sent[-1] == "wf:explorator:geo_beamer:a1:fuel"     # and it found the receipt from before the restart
+
+
+async def test_grants_and_sends_are_checkpointed_at_once(tmp_path):
+    db, client = _db(tmp_path), FakeClient()
+    eng = _engine(db, client)
+    share = tmp_path / "share"
+    eng.checkpointer = Checkpointer(db.conn, str(share), every_ticks=10_000)
+    alloc = CapitalAllocator(eng)
+    alloc.post(Bid("commerce", "repay", "debt_sweep", {"amount": 5}, 5, priority=P_TREASURY), tick=9)
+    alloc.allocate(9, Treasury(cash_usd=3_000_000, debt_usd=10, fortress_usd=1_000_000))
+
+    def snapshot(sql: str) -> Any:
+        return sqlite3.connect(str(share / "ground_segment.snapshot.db")).execute(sql).fetchone()
+
+    assert snapshot("SELECT status FROM swarm_bids")[0] == "GRANTED"
+    await eng.tick(9, CLEAR)
+    assert snapshot("SELECT status FROM durable_journal WHERE step_name = 'repay'")[0] == "DONE"
+
+
+async def test_failed_campaign_backs_off_then_stops(tmp_path):
+    from ground_segment.durable.allocator import MAX_ATTEMPTS, RETRY_BACKOFF_TICKS
+
+    db, client = _db(tmp_path), FakeClient()
+    eng = _engine(db, client)
+    alloc = CapitalAllocator(eng)
+    t = Treasury(cash_usd=3_000_000, debt_usd=10, fortress_usd=1_000_000)
+    bid = Bid("commerce", "repay", "debt_sweep", {"amount": 5}, 5, priority=P_TREASURY)
+    tick = 1
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        assert alloc.post(bid, tick)
+        assert alloc.allocate(tick, t)["granted"] == ["commerce:repay"]
+        await eng.tick(tick, CLEAR)
+        _receipt(db, tick + 1, "repay_credit rejected: no debt", ok=False)
+        assert (await eng.tick(tick + 1, CLEAR)).failed == [f"wf:commerce:repay:a{attempt}"]
+        alloc.release_finished(tick + 1)
+        assert not alloc.post(bid, tick + 2)                         # no paying again on the next tick
+        tick = tick + 1 + RETRY_BACKOFF_TICKS * 2 ** (attempt - 1)   # wait doubles after each failure
+    assert not alloc.post(bid, tick + 10_000)                        # out of attempts, however long we wait
+    assert "needs reset" in alloc.decisions()[-1]["reason"]
+    assert len([k for k in client.sent if k.endswith(":repay")]) == MAX_ATTEMPTS
+    assert alloc.reset("commerce:repay") and alloc.post(bid, tick + 10_001)
+
+
+async def test_a_campaign_that_keeps_crashing_is_failed(tmp_path):
+    db, client = _db(tmp_path), FakeClient()
+    eng = _engine(db, client)
+
+    async def broken(ctx, inp):
+        raise KeyError("missing input")
+
+    eng.register("broken", broken)
+    eng.start("wf-x", "broken", {}, tick=1)
+    for tick in range(1, eng.max_crashes):
+        assert "wf-x" in (await eng.tick(tick, CLEAR)).suspended
+    assert (await eng.tick(eng.max_crashes, CLEAR)).failed == ["wf-x"]
+    assert "5 ticks in a row" in eng.get("wf-x")["last_error"]
+    assert eng.active() == []

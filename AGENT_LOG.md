@@ -458,3 +458,10 @@
 - **Locks:** `GIT_OPS` (held for one push; released)
 - **Details:** 121 tests pass offline on the combined branch with the locked dependencies. The hotfix's gate 3 (paid live test stand) and the upload and rebind are NOT done; those need `LIVE_API_ACTIONS`.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:34] `claude-advisory` — `DONE`
+- **Task:** Fixed the three issues from the PR #10 review in the durable layer, on the PR #14 branch (`combined/watchdog-notes-mcp-hotfix`). Opt-in code only; nothing wired, no live actions, no deploy.
+- **Files:** `ground_segment/durable/engine.py`, `ground_segment/durable/allocator.py`, `ground_segment/durable/checkpoint.py`, `tests/test_durable_swarm.py` (authored by `claude-durable-swarm`, whose claim was `RELEASED` at 13:10); all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** Receipts are matched only after the send (and never twice); workflow ids count attempts, not ticks, and grants and sends are checkpointed at once; failed bids back off and stop after 3 attempts, crashing workflows fail after 5 ticks, granted workflows get a deadline. 6 new tests fail on `main` and pass here; full suite 127 passed offline.
+- **Status:** `RELEASED`
