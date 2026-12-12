@@ -43,6 +43,9 @@ class DeterministicFastLoop:
         self._compiler: Optional[CatalogCompiler] = None
         self._last_pm_log_tick: int = -100
         self._last_pm_sig: str = ""
+        # Opt-in durable layer (journaled workflows over the hosted MCP). None unless ENABLE_DURABLE_SWARM is set.
+        from .durable.runtime import DurableRuntime
+        self.durable = DurableRuntime.from_env(config, db, client)
 
     @property
     def _nodes_without_robotic_repair(self) -> Dict[str, int]:
@@ -181,6 +184,10 @@ class DeterministicFastLoop:
         # or burning idempotency keys before live HITL verification completes!
         if self.config.dry_run:
             return
+
+        # 1.1 Durable layer: started in the background and never awaited, so it cannot delay or break this tick.
+        if self.durable is not None:
+            self.durable.kick(tick, telem)
 
         # 1.25 Evaluate replay-tested Post-Mortem Guardrails ($0, deterministic, <1 ms)
         pm_report: Optional[Dict[str, Any]] = None

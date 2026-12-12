@@ -191,8 +191,11 @@ async def frontier_sweep(ctx: Any, inp: Dict[str, Any]) -> Dict[str, Any]:
         raise WorkflowFailed("frontier_sweep: no hosted MCP client on the engine (set engine.hosted_mcp)")
 
     async def sweep() -> Dict[str, Any]:
+        import asyncio
+
         catalog = await mcp.call("get_catalog")
-        found = explore(catalog, inp.get("bases") or [], inp.get("occupied") or [])
+        # The trajectory scans take seconds; run them off the event loop so the supervisor's tick is not held up.
+        found = await asyncio.to_thread(explore, catalog, inp.get("bases") or [], inp.get("occupied") or [])
         top = int(inp.get("top", 2))
         return {"tick": int(catalog.get("tick", ctx.tick)),
                 "regions": {r: [asdict(f) for f in items if f.verdict == "PROBE"][:top]

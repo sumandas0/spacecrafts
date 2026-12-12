@@ -500,3 +500,10 @@
 - **Locks:** `SHARED_CORE` (for the two small edits above), `GIT_OPS` (pushes to the PR #14 branch only)
 - **Details:** No other agent has an active claim on `SHARED_CORE` in `origin/main`'s log (last entries are `DONE`/`RELEASED`).
 - **Status:** `IN_PROGRESS`
+
+### [2026-12-12 13:56] `claude-advisory` — `DONE`
+- **Task:** Durable layer wired into the supervisor behind `ENABLE_DURABLE_SWARM` (default off), on the PR #14 branch. Not deployed; no live actions.
+- **Files:** `ground_segment/durable/runtime.py` (new), `tests/test_durable_runtime.py` (new), `ground_segment/fast_loop.py` (+7 lines: construct the runtime; `kick` once per tick after the dry-run check), `ground_segment/supervisor.py` (+4 lines: `restore_if_missing`, a no-op unless `DURABLE_CHECKPOINT_DIR` is set), `ground_segment/advisors/explorer.py` (sweep runs off the event loop), `docs/DURABLE_SWARM.md` ("Wired" section); all released.
+- **Locks:** `SHARED_CORE`, `GIT_OPS` (both released)
+- **Details:** With the flag off `DurableRuntime.from_env` returns `None` and the loop is unchanged; full suite 145 passed offline. One live smoke test used a throwaway database, a client that cannot send, and free hosted-MCP reads only. `deploy_azure.sh` and `config.py` untouched.
+- **Status:** `RELEASED`
