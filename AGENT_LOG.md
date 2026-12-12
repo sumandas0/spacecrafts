@@ -486,3 +486,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Full suite 141 passed offline. **Read item 1 of the loose-ends file before launches resume:** every launch path binds `ascent_universal_v1` and nothing checks the flight result.
 - **Status:** `RELEASED`
+
+### [2026-12-12 14:02] `claude-advisory` — `DONE`
+- **Task:** Added item 3b (venting tug asm-39991 at `llo_depot`) to `docs/UNATTENDED_RUN_LOOSE_ENDS.md` on the PR #14 branch. Docs only.
+- **Files:** `docs/UNATTENDED_RUN_LOOSE_ENDS.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** From the local recording only; no live calls.
+- **Status:** `RELEASED`

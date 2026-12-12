@@ -15,6 +15,8 @@ Read-only review of the live supervisor on `main` (91f37f6), written for whoever
 
 **3. Powered descent is also failing.** Our recording shows a lunar landing lost at tick 3615 (358 m/s against a 7.5 m/s limit). Not reviewed further.
 
+**3b. The tug `lunar_isru_tug_v2` (asm-39991) at `llo_depot` is venting propellant and slowly losing health.** Our recording has 187 `cryo_ullage` faults, one every 2 ticks now: tank pressure 315 kPa against the 285 kPa relief valve, so it vents. Health fell from 0.97 to 0.91 over the last 360 ticks and bus temperature is 314 K. A receipt at tick 3615 says it has too little propellant to move. The fault text says to raise `cryocooler_kw`; the v18.3 spec warns that each 1 kW of cryocooler adds 1.15 kW of bus heat and that over-driving it on a small-radiator stage ends in thermal runaway above 395 K. Options from the spec: a modest cryocooler setting inside the radiator margin, vent the residual propellant with the site program's `vent` actuator, or `scrap_assembly` it for metals. Left alone for the window it keeps venting and would reach roughly half health.
+
 ## Would lose money or stall if triggered
 
 **4. Receipts can be lost after a stream epoch reset. (Mechanism confirmed, trigger conditional)** `fast_loop.py:163-178` compares `_last_receipt_seq` by `seq` only; the ingestor restarts `seq` on a reset. No receipt is seen until `seq` passes the old mark, so every workflow that already paid times out and respawns. The cursor also advances before the guilds run, so an exception later in the tick drops that tick's receipts. Fix: reset the mark when the stored epoch changes; advance it after the tick succeeds.
