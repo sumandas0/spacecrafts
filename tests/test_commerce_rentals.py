@@ -21,7 +21,9 @@ from ground_segment.db import GroundDB
 @pytest.mark.asyncio
 async def test_commerce_undercut_rentals_pads_utilities_and_dynamic_undercutting(tmp_path: Path) -> None:
     db = GroundDB(str(tmp_path / "rent.db"))
-    cfg = GroundConfig(api_url="http://127.0.0.1:8787", api_token="sr-test", db_path=str(tmp_path / "rent.db"))
+    cfg = GroundConfig(
+        api_url="http://127.0.0.1:8787", api_token="sr-test", db_path=str(tmp_path / "rent.db"), growth_debt_cap_usd=0.0
+    )
 
     dispatched: List[Dict[str, Any]] = []
 

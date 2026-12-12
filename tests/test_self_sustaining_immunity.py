@@ -43,14 +43,14 @@ async def test_central_treasury_guard_blocks_debt_fortress_and_double_spend(tmp_
     )
     client = SpaceRaceClient(cfg, db)
     try:
-        # 1. Carrying debt MUST block cash spends, while allowing $0 ops & repay_credit
+        # 1. Debt above the growth cap MUST block cash spends, while allowing $0 ops & repay_credit
         db.persist_packet(
             1,
             {
                 "seq": 1,
                 "tick": 200,
                 "kind": "telemetry_pulse",
-                "data": {"cash": 1_800_000.0, "credit_debt": 500_000.0, "home_spaceport_id": "earth_mojave", "assemblies": []},
+                "data": {"cash": 1_800_000.0, "credit_debt": 2_500_000.0, "home_spaceport_id": "earth_mojave", "assemblies": []},
             },
         )
         spend_batch = [

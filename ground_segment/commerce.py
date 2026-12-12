@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .catalog_compiler import CatalogCompiler
 from .client import SpaceRaceClient
@@ -54,6 +55,15 @@ def sanitize_untrusted_text(raw: str, max_len: int = 180) -> Tuple[str, bool]:
     return cleaned[:max_len], False
 
 
+MATCH_END_TICK = 10_080  # /v1/catalog meta.default_match_ticks
+FINAL_REPAY_TICKS = 300  # sweep all debt in the closing window: it is subtracted from NEV
+GROWTH_DRAW_STOP_TICKS = 900  # no new growth debt late in the match: launches would not pay back
+GROWTH_DEBT_MARGIN_USD = 100_000.0  # carry target sits this far under the cap (fee + interest headroom)
+MIN_GROWTH_DRAW_USD = 500_000.0  # a smaller draw cannot fund a launch: it would only add the 2% fee and interest
+CREDIT_MOVE_COOLDOWN_TICKS = 6  # telemetry lags a queued draw; never draw twice against stale debt
+CASHFLOW_WINDOW_TICKS = 30
+
+
 class CommerceDesk:
     """Deterministic P1 Commerce Guild: Sentinel + RFP Sniper + TreasurySweeper + Utility Tariffs."""
 
@@ -66,6 +76,20 @@ class CommerceDesk:
         self._last_macro_rank: List[Dict[str, Any]] = []
         self._top5_rivals: List[str] = []
         self._last_listings: List[Dict[str, Any]] = []
+        self._rev_samples: Deque[Tuple[int, float]] = deque(maxlen=128)
+        self._last_credit_draw_tick: int = -100
+
+    def _cashflow_per_tick(self, telem: Dict[str, Any], tick: int) -> float:
+        """Rolling macro revenue $/tick (beamed power + orbital compute) over the last CASHFLOW_WINDOW_TICKS."""
+        rev = float(telem.get("beamed_power_revenue_usd", 0.0) or 0.0) + float(
+            telem.get("orbital_compute_revenue_usd", 0.0) or 0.0
+        )
+        if not self._rev_samples or tick > self._rev_samples[-1][0]:
+            self._rev_samples.append((tick, rev))
+        while len(self._rev_samples) > 2 and tick - self._rev_samples[1][0] >= CASHFLOW_WINDOW_TICKS:
+            self._rev_samples.popleft()
+        t0, r0 = self._rev_samples[0]
+        return (rev - r0) / (tick - t0) if tick - t0 >= 10 else 0.0
 
     @property
     def macro_rankings(self) -> List[Dict[str, Any]]:
@@ -85,10 +109,47 @@ class CommerceDesk:
         # 1. Sentinel DM Scrubbing (zero untrusted prose reaches Claude)
         self._scrub_unprocessed_dms(tick)
 
-        # 2. TreasurySweeper: aggressively pay down Venture Credit debt (full or incremental)
-        # while strictly keeping liquid cash >= max($1,000,000, fortress_reserve_usd, 20% cash)
+        # 2. Growth credit + TreasurySweeper. While cashflow < growth_repay_cashflow_usd the venture line is
+        #    carried at (cap - margin) to fund launches; once cashflow clears the bar (or the match is closing)
+        #    debt is swept to $0. Liquid cash always stays >= max($1,000,000, fortress_reserve_usd, 20% cash).
         fortress_floor = max(1_000_000.0, self.config.fortress_reserve_usd, 0.20 * cash)
-        if debt > 100.0:
+        cashflow = self._cashflow_per_tick(telem, tick)
+        summary["cashflow_per_tick"] = round(cashflow, 1)
+        growth_cap = float(self.config.growth_debt_cap_usd)
+        closing = tick >= MATCH_END_TICK - FINAL_REPAY_TICKS
+        growth_mode = growth_cap > 0.0 and not closing and cashflow < self.config.growth_repay_cashflow_usd
+        carry_target = max(0.0, growth_cap - GROWTH_DEBT_MARGIN_USD)
+        if growth_mode:
+            draw_amt = round(carry_target - debt, 2)
+            if draw_amt >= MIN_GROWTH_DRAW_USD and tick < MATCH_END_TICK - GROWTH_DRAW_STOP_TICKS:
+                key = f"dealer:growth-draw:{tick // 20}"
+                if tick - self._last_credit_draw_tick >= CREDIT_MOVE_COOLDOWN_TICKS and not self.db.has_dispatched(key):
+                    self._last_credit_draw_tick = tick
+                    await self.client.dispatch_actions(
+                        key,
+                        [{"kind": "draw_credit", "amount": draw_amt}],
+                        workflow_id="commerce-treasury",
+                        current_tick=tick,
+                    )
+                    self.db.log_agent_decision(
+                        tick, "trade_dealer", "growth_credit",
+                        f"Drew ${draw_amt:,.0f} venture credit for expansion (cashflow ${cashflow:,.0f}/tick < "
+                        f"${self.config.growth_repay_cashflow_usd:,.0f}; debt -> ${carry_target:,.0f})",
+                    )
+                    summary["actions"] += 1
+            elif debt > growth_cap - GROWTH_DEBT_MARGIN_USD / 2.0:
+                # Interest accrual: trim back to the carry target so spenders never hit the cap
+                pay_amt = round(debt - carry_target, 2)
+                key = f"dealer:growth-trim:{tick // 20}"
+                if cash - pay_amt >= fortress_floor and not self.db.has_dispatched(key):
+                    await self.client.dispatch_actions(
+                        key,
+                        [{"kind": "repay_credit", "amount": pay_amt}],
+                        workflow_id="commerce-treasury",
+                        current_tick=tick,
+                    )
+                    summary["actions"] += 1
+        elif debt > 100.0:
             if (cash - debt) >= fortress_floor + 100_000.0:
                 pay_amt = round(debt * 1.005 + 500.0, 2)
                 key = f"dealer:repay-debt:{tick // 5}"

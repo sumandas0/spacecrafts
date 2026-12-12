@@ -70,8 +70,8 @@ async def test_isru_bootstrap_respects_debt_and_1m_fortress_guards(tmp_path: Pat
     guild = LunarBiopharmaGuild(cfg, db, client)  # type: ignore[arg-type]
 
     try:
-        # Carrying debt -> MUST NOT spawn ISRU bootstrap
-        await guild.step(_base_telem(500, cash=2_500_000.0, debt=200_000.0), [])
+        # Debt above the growth cap -> MUST NOT spawn ISRU bootstrap
+        await guild.step(_base_telem(500, cash=2_500_000.0, debt=2_600_000.0), [])
         assert db.list_workflows(active_only=True) == []
 
         # $0 debt but cash - $860k < $1.1M -> MUST NOT spawn
@@ -117,7 +117,7 @@ async def test_isru_bootstrap_e2e_under_38t_cap_and_direct_shackleton_landing(tm
         assert l1_launch["weather_override"] is False
         assert sum(l1_launch["cargo"].values()) == pytest.approx(7.0)  # +10.8 +19.45 = 37.25t <= 38.0t!
 
-        # 4. Arrival at leo_return -> deploy tug + scavenge Stage-2 + scrap Stage-2
+        # 4. Arrival at leo_return -> deploy tug -> sequential 8.5t Stage-2 scavenge -> scrap next tick!
         await guild.step(_base_telem(606, cash=2_200_000.0), [])
         wf = db.list_workflows(active_only=True)[0]
         tug_lbl = wf["context"]["tug_asm_label"]
@@ -125,21 +125,30 @@ async def test_isru_bootstrap_e2e_under_38t_cap_and_direct_shackleton_landing(tm
             _base_telem(607, cash=2_200_000.0),
             [{"ok": True, "created_id": "asm-tug-72", "summary": f"deployed '{tug_lbl}' (asm-tug-72)"}],
         )
+        # Sequential: scavenge happens on T607 (8.5t = 7.28 + 1.22), scrap does NOT happen in the same tick!
+        s2_ref = [a for a in client.batches[-1]["actions"] if a["kind"] == "refuel_assembly" and a.get("from_assembly_id") == "asm-mk2-1"][0]
+        assert s2_ref["lox_tonnes"] == pytest.approx(7.28)
+        assert s2_ref["lh2_tonnes"] == pytest.approx(1.22)
+        assert not any(a["kind"] == "scrap_assembly" for a in client.batches[-1]["actions"])
+
+        await guild.step(_base_telem(608, cash=2_200_000.0), [])
         assert any(a["kind"] == "scrap_assembly" and a["assembly_id"] == "asm-mk2-1" for a in client.batches[-1]["actions"])
 
-        # 5. L2 tanker build + launch (37.5t pure hydrolox <= 38.0t!) + TLI departure
-        await guild.step(_base_telem(608, cash=2_200_000.0), [])
+        # 5. L2 tanker build + launch (37.0t pure hydrolox <= 38.0t!) -> sequential scavenge -> TLI departure
+        await guild.step(_base_telem(609, cash=2_200_000.0), [])
         wf = db.list_workflows(active_only=True)[0]
         l2_lbl = wf["context"]["l2_mk2_label"]
         await guild.step(
-            _base_telem(609, cash=1_500_000.0),
+            _base_telem(610, cash=1_500_000.0),
             [{"ok": True, "created_id": "asm-mk2-2", "summary": f"built '{l2_lbl}' (asm-mk2-2)"}],
         )
         l2_launch = [a for a in client.batches[-1]["actions"] if a["kind"] == "launch_transit"][0]
         assert sum(l2_launch["cargo"].values()) == pytest.approx(37.0)
         assert l2_launch["destination_node"] == STAGING_HUB
 
-        await guild.step(_base_telem(613, cash=1_500_000.0), [])
+        await guild.step(_base_telem(614, cash=1_500_000.0), [])
+        assert not any(a["kind"] == "scrap_assembly" for a in client.batches[-1]["actions"])
+        await guild.step(_base_telem(615, cash=1_500_000.0), [])
         tli_launch = [a for a in client.batches[-1]["actions"] if a["kind"] == "launch_transit"][0]
         assert tli_launch["destination_node"] == LLO_HUB
         assert tli_launch["kits"] == ["kit-isru-1"]
@@ -298,3 +307,132 @@ def test_sim_twin_lunar_reentry_and_shackleton_descent_100_percent_pass() -> Non
             fuel_fraction=0.28, dispersion_seed=seed,
         )
         assert res.success, f"Shackleton descent seed {seed} failed: {res.diagnostic}"
+
+
+@pytest.mark.asyncio
+async def test_l1_rud_or_missing_kit_aborts_immediately_without_zombie_l2(tmp_path: Path) -> None:
+    db = GroundDB(str(tmp_path / "lb_rud.db"))
+    cfg = GroundConfig(api_url="http://mock", api_token="tok", db_path=str(tmp_path / "lb_rud.db"))
+    client = _FakeClient(db)
+    guild = LunarBiopharmaGuild(cfg, db, client)  # type: ignore[arg-type]
+
+    try:
+        db.upsert_workflow(
+            "wf-lunar-isru-900",
+            "auto_lunar_isru_bootstrap",
+            "L1_SCAVENGE",
+            {"home_pad": "earth_mojave", "staging_hub": STAGING_HUB, "launch_az_deg": LEO_RETURN_AZ_DEG, "target_surface": LUNAR_SURFACE_SITE},
+            {"started_tick": 900, "l1_mk2_id": "asm-rud-1", "tug_kit_id": "kit-39150", "tug_asm_label": "lunar_isru_tug_905", "l1_deploy_tick": 905},
+            905,
+        )
+        await guild.step(
+            _base_telem(906, cash=2_500_000.0),
+            [{"ok": False, "summary": "unknown stowed payload kit 'kit-39150'"}],
+        )
+        assert db.list_workflows(active_only=True) == []
+        wfs = db.list_workflows(active_only=False)
+        assert wfs[0]["state"] == "FAILED"
+        assert "zombie" in str(wfs[0]["last_error"]).lower()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_prestaged_hydrolox_tops_tug_to_71_5t_without_overfill(tmp_path: Path) -> None:
+    db = GroundDB(str(tmp_path / "lb_pre.db"))
+    cfg = GroundConfig(api_url="http://mock", api_token="tok", db_path=str(tmp_path / "lb_pre.db"))
+    client = _FakeClient(db)
+    guild = LunarBiopharmaGuild(cfg, db, client)  # type: ignore[arg-type]
+
+    try:
+        # Simulate live leo_return inventory delivered by mk2_lun2_3047 (31.0t LOX + 6.0t LH2)
+        db.kv_set("last_cold_state", {"inventories": {STAGING_HUB: {"lox": 31.0, "lh2": 6.0}}})
+        db.upsert_workflow(
+            "wf-lunar-isru-910",
+            "auto_lunar_isru_bootstrap",
+            "L1_SCRAP_AND_CHECK",
+            {"home_pad": "earth_mojave", "staging_hub": STAGING_HUB, "launch_az_deg": LEO_RETURN_AZ_DEG, "target_surface": LUNAR_SURFACE_SITE},
+            {"started_tick": 910, "l1_mk2_id": "asm-mk2-1", "tug_asm_id": "asm-tug-72", "isru_kit_id": "kit-isru-1", "l1_scavenge_tick": 914},
+            914,
+        )
+        await guild.step(_base_telem(915, cash=2_500_000.0), [])
+        acts = client.batches[-1]["actions"]
+        pre_ref = [a for a in acts if a["kind"] == "refuel_assembly"][0]
+        assert pre_ref["lox_tonnes"] + pre_ref["lh2_tonnes"] == pytest.approx(30.0, abs=0.05)
+        wf = db.list_workflows(active_only=True)[0]
+        assert wf["state"] == "L2_WAIT_CASH"
+        assert wf["context"]["prestaged_loaded_t"] == pytest.approx(30.0, abs=0.05)
+
+        # When L2 arrives, node topup is clamped to 18.5t so 14.5 + 30.0 + 8.5 + 18.5 = 71.5t <= 72.0t!
+        db.upsert_workflow(
+            "wf-lunar-isru-910",
+            "auto_lunar_isru_bootstrap",
+            "L2_IN_TRANSIT",
+            wf["spec"],
+            {**wf["context"], "l2_mk2_id": "asm-mk2-2", "l2_launch_tick": 916},
+            916,
+        )
+        await guild.step(_base_telem(919, cash=1_500_000.0), [])
+        node_ref = [a for a in client.batches[-1]["actions"] if a["kind"] == "refuel_assembly" and not a.get("from_assembly_id")][0]
+        assert node_ref["lox_tonnes"] + node_ref["lh2_tonnes"] == pytest.approx(18.5, abs=0.05)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_adaptive_have_b_clamping_and_capsule_bootstrap_36_98t_cap(tmp_path: Path) -> None:
+    db = GroundDB(str(tmp_path / "lb_clamp.db"))
+    cfg = GroundConfig(api_url="http://mock", api_token="tok", db_path=str(tmp_path / "lb_clamp.db"))
+    client = _FakeClient(db)
+    guild = LunarBiopharmaGuild(cfg, db, client)  # type: ignore[arg-type]
+
+    try:
+        asms = [
+            {"assembly_id": "asm-isru", "label": "lunar_south_pole_isru_1", "node_id": LUNAR_SURFACE_SITE, "health": 0.99, "in_transit": False, "power_ratio": 1.0, "battery_kwh": 800.0},
+            {"assembly_id": "asm-fab", "label": "llo_fabricator_1", "node_id": LLO_HUB, "health": 0.99, "in_transit": False},
+            {"assembly_id": "asm-cap-llo", "label": "llo_return_cap_1", "node_id": LLO_HUB, "health": 0.99, "in_transit": False},
+        ]
+        # Feed server exact-quantity rejections -> next tick MUST clamp to 94% of `have`!
+        await guild.step(
+            _base_telem(950, cash=1_500_000.0, extra_asms=asms),
+            [
+                {"ok": False, "summary": "insufficient water_ice at shackleton_rim: need 6.00t, have 3.50t"},
+                {"ok": False, "summary": "insufficient zero_g_biopharma at llo_depot: need 7.50t, have 5.00t"},
+            ],
+        )
+        all_acts = [a for b in client.batches for a in b["actions"]]
+        md_act = next(a for a in all_acts if a["kind"] == "fire_mass_driver")
+        assert md_act["cargo"]["water_ice"] == pytest.approx(3.29, abs=0.02)
+        ret_act = next(a for a in all_acts if a["kind"] == "launch_transit")
+        assert ret_act["cargo"]["zero_g_biopharma"] == pytest.approx(4.70, abs=0.02)
+
+        # Verify capsule bootstrap launch cargo is 10.0t (8.57 + 1.43) -> total 7.65 + 8.13 + 11.20 + 10.00 = 36.98t <= 38.0t!
+        db.upsert_workflow(
+            "wf-llo-capfab-960",
+            "auto_llo_capsule_bootstrap",
+            "WAIT_BUILD",
+            {"home_pad": "earth_mojave"},
+            {
+                "started_tick": 960,
+                "mk2_label": "mk2_c",
+                "tug_kit_label": "kit_t",
+                "cap_kit_label": "kit_c",
+                "fab_kit_label": "kit_f",
+            },
+            960,
+        )
+        await guild.step(
+            _base_telem(961, cash=1_500_000.0),
+            [
+                {"ok": True, "created_id": "asm-c", "summary": "built 'mk2_c' (asm-c)"},
+                {"ok": True, "created_id": "kit-t", "summary": "packed 'kit_t' (kit-t)"},
+                {"ok": True, "created_id": "kit-c", "summary": "packed 'kit_c' (kit-c)"},
+                {"ok": True, "created_id": "kit-f", "summary": "packed 'kit_f' (kit-f)"},
+            ],
+        )
+        cap_launch = [a for a in client.batches[-1]["actions"] if a["kind"] == "launch_transit"][0]
+        assert sum(cap_launch["cargo"].values()) == pytest.approx(10.0)
+        assert cap_launch["cargo"]["lox"] == pytest.approx(8.57)
+        assert cap_launch["cargo"]["lh2"] == pytest.approx(1.43)
+    finally:
+        db.close()

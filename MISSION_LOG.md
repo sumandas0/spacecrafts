@@ -32,3 +32,30 @@
 
 | **12:49 PM** | `2612` | **PR #5 Post-Mortem Guardrails & Anti-Wipeout Diversification LIVE (`--0000018`)** | Merged PR #5 (`feat/postmortem`, `60fb7bb` → `main` `953540d`) and wired all replay-tested post-mortem rules directly into the live 1 Hz supervisor (`fast_loop.py`, `mechanics.py`, `board.py`, `explorator.py`, `dashboard.py`): early thermal/spares throttling (`>3` failed `structural_parts` repairs, `>=318 K` degraded, `<0.55` health, `>=340 K`), automatic critical quarantine, **Gate 5 `<=65%` single-orbit fleet concentration cap**, blackout `None`-safety, and `/api/mcp/guardrails`. Verified **`69/69` pytest PASS** and deployed `v20261212204717` → **`spacerace-ground-segment--0000018`** (`100%` traffic, `healthy: true`, `dropped_gaps: 0`, `rules_evaluated: 8`, debt down to `$167k`). |
 | **12:53 PM** | `2535–2679` | **Lunar Zero-G Biopharma Monopoly LIVE on Azure (`--0000019`) + `$0` Debt + Direct Lunar Return HITL PASS** | Registered & live-HITL certified `bp_lunar_return_capsule_v1` first shot (`$2,000`, `10,950 m/s`, `-6.0°`, `7.5 t` biopharma -> **`7.57 m/s` touchdown**, `5.69g`). Built `ground_segment/lunar_biopharma.py` (`LunarBiopharmaGuild`) + `tests/test_lunar_biopharma.py` with 5 production gotcha fixes (`<=38.0t` Mk-II cap, `ctx["mk2_id"]` reaper protection, Priority #0 capital reservation in `explorator.py`, `+1.2t LH2` boiloff margin, dynamic LLO fuel contingency + starter capsule/fabricator bootstrap). Verified **`73/73` pytest PASS**; deployed `v20261212205202` → revision **`spacerace-ground-segment--0000019`** (`100%` traffic, `healthy: true`, `dropped_gaps: 0`, `fortress_reserve_usd: 1000000.0`). Live credit debt hit **`$0.00`**, cash **`$1,148,957`**, NEV **`$3,263,835`**. |
+| **1:08 PM** | `2930–3014` | **P0 Watchdog Save: Fixed Server `body_mu_m3_s2` Schema Break + Froze Zombie Workflow (`$1` Brake)** | Won **`+$218,000`** from `Starlink & HST LEO Debris-Tracking Relay SLA` (`T2930`). Caught mid-match live server schema break (`body_mu_m3_s2` removed at `stream_epoch=9` → `flt-39153` RUD at `T+0.0s`). Audited all 5 `flight_sw/*.py` scripts (only `ascent_universal.py` affected), patched fallback `mu = local_g_ms2 * r * r`, hot-swapped live `ascent_universal_v1` (`gnc-39235`), passed **1× live HITL (`37.25 t` Mk-II `152.9×388.1 km`, `0.54 m/s` ASDS recovery, `10.02 t` fuel spare)**, and applied a `$50` credit brake (`$1` fee) to freeze zombie `wf-lunar-isru-2930` before it could burn `$630k` on Launch 2. |
+
+
+## 2026-12-12 13:18 — Azure Revision `v20261212211712` Live (`T3283`, NEV `$4.09M`, Zombie Wiped!)
+- **Live Ascent Verified (`flt-39277`, `T3048`):** Hot-swapped `ascent_universal_v1` (`gnc-39235`) nailed `152.1 × 386.9 km` orbit (`14.8t` Stage-2 fuel left) + **Stage-1 booster recovered** (cutting next Mk-II cost to `$347k`), pre-staging **`37.0t` hydrolox** (`31.0t LOX + 6.0t LH2`) in `leo_return`.
+- **5 Hardening Patches Shipped (`78/78` pytest PASS):**
+  1. Verified launch/deploy receipts & immediate RUD/missing-kit abort (eliminates zombie workflows).
+  2. Sequential `8.5t` (`7.28 LOX / 1.22 LH2`) Stage-2 scavenge 1 tick before `scrap_assembly`.
+  3. Automatic pre-staged `leo_return` hydrolox load (`+30.0t`) + `71.5t` tank-headroom clamp on L2 → guarantees **`~19.4t` arrival surplus at `llo_depot`** for direct `shackleton_rim` landing with zero contingency tanker!
+  4. Adaptive `have B` clamping (`94%` safety factor, exact `85.7/14.3` hydrolox ratio) on mass driver, capsule TEI returns, and Earth spot sells.
+  5. Exact `8.13t` capsule BOM mass cap (`10.0t` hydrolox cargo → `36.98t <= 38.0t`) in `auto_llo_capsule_bootstrap`.
+- **Also Shipped:** `claude-main`'s collision-risk diversification (`pm-collision-risk` live, kit insurance) + `flight_sw/ascent_universal.py` (`local_g_ms2` fix).
+- **Live Standing (`T3282–T3283`):** Cash **`$1,897,859`** (`~10` ticks from clean Lunar ISRU Launch 1!), NEV **`$4,092,594`**, `8/8` stations healthy (`min_hp=0.88`, `max_T=309.8K`), `active_workflows=0`, `dropped_gaps=0`.
+
+
+## 2026-12-12 13:33 — Live `site_fdir_overclock_v3` Hotfix (`edge-39940`), Fleet 100% Repaired, & Critical LH2 Stoichiometry Finding (`T3621`)
+- **Fixed Cryocooler Thermal Runaway:** Patched `flight_sw/site_fdir_universal.py` with Stefan-Boltzmann radiator capping (`(348 / t_bus)^4`), passed `$750` live `cryo_boiloff` HITL (`max_T = 300.1K`), and uploaded live **`edge-39940`** — zero thermal runaways across `40–71t` cryo tugs (`306–314K`).
+- **Fleet 100% Restored:** Delivered `1.0t` avionics to `leo_return` (`6/6` LEO stations repaired to `100%` hp) and `1.0t` `structural_parts` to `llo_depot` (`llo_shipyard_1` repaired to `100%` hp). Staged `kit-40221` (`bp_lunar_return_capsule_v1`) + `kit-40222` (`bp_ff_spares_fabricator`) at `leo_return`, and `lunar_isru_tug_v2` (`asm-39991`, `96%` hp) at `llo_depot`.
+- **Root Cause of `flt-40369` (`T3615`):** `asm-40219` arrived at `llo_depot` with `17.09t` total `fuel_t`, but differential LH2 boiloff during the 14-tick TLI cruise left only `1.62t` LH2 (`11.34t` burnable hydrolox → `1,723 m/s`, `0.4t` LH2 short of landing). **Lesson locked in:** Always check stoichiometric `LH2 >= 2.6t` (not raw `fuel_t`) before powered descent, and over-load LH2 slightly on TLI cruises!
+
+
+## 2026-12-12 13:45 — Combined Azure Cutover Live (`T3908`): Per-Tick Earnings UI + Growth Credit + Blob Persistence + Tier-0 Safety Net
+- **All `111/111` tests PASS (`22.6s`).**
+- **Live on `https://spacerace-ground-segment.proudglacier-221e7291.westus3.azurecontainerapps.io/`:**
+  - **Live Per-Tick Earnings Counter & Distribution** hero panel auto-refreshing every `1.5s` (`+$1,830/t` latest gross, `-$221/t` debt interest, `+$1,504/t` net, `$36.1k/real min`, `72.9%` Beamed Power / `27.1%` Compute / `0.0%` Biopharma).
+  - **Growth Credit Compounder** (`GROWTH_DEBT_CAP_USD=$2.4M`) unfreezes automated GEO/LEO/Lunar expansion while protecting the `$1M` Fortress.
+  - **Azure Blob DB Persistence (`stbluehats36899`)** + **Tier-0 Safety Net** (`ops_halt`, launch breaker) + **Stoichiometric `LH2 >= 2.65t` Lunar landing guard**.

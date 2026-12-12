@@ -4,7 +4,9 @@ import math
 def compute_apsides(telem):
     r = telem["r_m"]
     r_body = telem["body_radius_m"]
-    mu = telem["body_mu_m3_s2"]
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu <= 0.0:
+        mu = telem["local_g_ms2"] * r * r
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     energy = 0.5 * (vr * vr + vt * vt) - mu / r

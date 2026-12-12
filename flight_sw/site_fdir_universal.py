@@ -171,17 +171,33 @@ def step_site(telem, mem):
     ):
         cmd["duty_cycle"] = 1.48
 
-    # Priority 5: Thermal-Headroom-Aware Carnot ZBO Cryocooling (prevent > 285 kPa relief venting)
+    # Priority 5: Stefan-Boltzmann Radiator-Aware Carnot ZBO Cryocooling
+    # Prevents >285 kPa cryo venting on depots while NEVER frying small-radiator tugs/stages (>395 K runaway)!
     max_ull = max(telem["lox_ullage_kpa"], telem["lh2_ullage_kpa"], telem["lch4_ullage_kpa"])
     if max_ull > 188.0 and batt > 0.12 and t_bus < 352.0:
-        # Cryocooler rejects 1.15x heat into bus radiator; shed industrial duty to stay cool while preserving cryo
+        heat_reject = telem.get("heat_reject_kw", 0.0)
+        if heat_reject == None:
+            heat_reject = 0.0
+        # Scale current radiator rejection by (348 K / t_bus)^4 to get true safe thermal rejection ceiling
+        if heat_reject > 0.5:
+            t_ref = max(250.0, t_bus)
+            ratio = 348.0 / t_ref
+            rad_cap_kw = heat_reject * ratio * ratio * ratio * ratio
+            max_safe_cryo = clamp((rad_cap_kw - base_kw) / 1.20, 0.0, 118.0)
+        else:
+            # Conservative fallback on first tick if heat_reject_kw not yet reported (protects small tugs!)
+            max_safe_cryo = 18.0
         cryo_req = clamp((max_ull - 180.0) * 2.1, 18.0, 118.0)
         if t_bus > 328.0:
             cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.15)
             cryo_req = min(cryo_req, 88.0)
         elif max_ull > 235.0 and batt < 0.45:
             cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.10)
-        cmd["cryocooler_kw"] = cryo_req
+        if t_bus > 342.0:
+            max_safe_cryo = max_safe_cryo * clamp((352.0 - t_bus) / 10.0, 0.0, 1.0)
+        cryo_cmd = min(cryo_req, max_safe_cryo)
+        if cryo_cmd >= 4.0:
+            cmd["cryocooler_kw"] = round(cryo_cmd, 1)
 
     # Priority 6: Dust Sweep & Silica Glaze Bakeout when power is healthy
     if telem["solar_dust_coat"] > 0.08 and batt > 0.40 and solar_flux > 0.1:

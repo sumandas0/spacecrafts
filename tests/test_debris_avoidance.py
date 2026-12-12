@@ -191,7 +191,9 @@ def test_debris_event_parser_and_shell_rerouting() -> None:
 @pytest.mark.asyncio
 async def test_db_debris_persistence_fast_loop_reflex_and_dashboard(tmp_path: Path) -> None:
     db = GroundDB(str(tmp_path / "debris.db"))
-    cfg = GroundConfig(api_url="http://127.0.0.1:8787", api_token="sr-test", db_path=str(tmp_path / "debris.db"))
+    cfg = GroundConfig(
+        api_url="http://127.0.0.1:8787", api_token="sr-test", db_path=str(tmp_path / "debris.db"), growth_debt_cap_usd=0.0
+    )
 
     dispatched: List[Dict[str, Any]] = []
 

@@ -15,6 +15,7 @@ recording shows it firing ahead of the loss. Nothing here talks to the game.
 from __future__ import annotations
 
 import json
+import os
 import statistics
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,6 +34,12 @@ RULE_KINDS: Dict[str, Tuple[str, str]] = {
     "min_cash_usd": ("cash on hand (USD)", "below"),
     "max_debt_usd": ("outstanding venture credit debt (USD)", "above"),
 }
+
+# ponytail: one flat cap on live /v1/catalog collision_risk_pct for NEW station deployments.
+# 25 sits between the calm shells at T2826 (geo/meo/llo/leo_freeflyer <= 17%) and the hot ones
+# (leo_return 36% at 0 t debris, leo_equatorial/sso_polar 100%). Tune via env without a code change;
+# move to risk-weighted share caps only if a flat line proves too blunt.
+MAX_DEPLOY_COLLISION_RISK_PCT = float(os.environ.get("MAX_DEPLOY_COLLISION_RISK_PCT", "25"))
 
 # Replay-validated fleet guardrails derived from the recorded leo_freeflyer loss (PR #5)
 # plus anti-concentration and treasury protection enforced live by the supervisor.
@@ -117,6 +124,19 @@ DEFAULT_LIVE_GUARDRAILS: Tuple[Dict[str, Any], ...] = (
         "throttle_duty": False,
     },
     {
+        "id": "pm-collision-risk",
+        "kind": "max_collision_risk_pct",
+        "threshold": MAX_DEPLOY_COLLISION_RISK_PCT,
+        "node_id": "",
+        "pattern": "",
+        "title": "Live collision risk above the deploy cap at an orbit where we hold stations",
+        "why": "Catalog collision risk can be high at ~0 t debris (congestion), which the event-sourced debris radar rates LOW.",
+        "action": "Add no stations to this orbit; send new ones to lower-risk shells (geo_ring, meo_ring, llo_depot).",
+        "severity": "warning",
+        "quarantine_expansion": False,
+        "throttle_duty": False,
+    },
+    {
         "id": "pm-fortress-cash",
         "kind": "min_cash_usd",
         "threshold": 1_000_000.0,
@@ -132,10 +152,10 @@ DEFAULT_LIVE_GUARDRAILS: Tuple[Dict[str, Any], ...] = (
     {
         "id": "pm-debt-guard",
         "kind": "max_debt_usd",
-        "threshold": 100.0,
+        "threshold": float(os.environ.get("GROWTH_DEBT_CAP_USD", "2400000")),
         "node_id": "",
         "pattern": "",
-        "title": "Carrying Venture Credit debt above $100",
+        "title": "Venture Credit debt above the growth cap",
         "why": "Prevents compounding debt/interest drag while expansion cashflows are weak.",
         "action": "Route surplus cash above Fortress floor into Venture Credit repayment.",
         "severity": "warning",

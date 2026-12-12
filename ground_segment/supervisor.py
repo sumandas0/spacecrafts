@@ -7,9 +7,10 @@ import signal
 
 import uvicorn
 
-from .client import SpaceRaceClient
+from .safety_net import SafetyNetClient
 from .config import GroundConfig
 from .dashboard import create_dashboard_app
+from . import persistence
 from .db import GroundDB
 from .fast_loop import DeterministicFastLoop
 from .ingestor import StreamIngestor
@@ -22,8 +23,9 @@ log = logging.getLogger("spacerace.supervisor")
 
 
 async def run_supervisor(config: GroundConfig) -> None:
+    await persistence.restore_snapshot(config)
     db = GroundDB(config.db_path)
-    client = SpaceRaceClient(config, db)
+    client = SafetyNetClient(config, db)
     ingestor = StreamIngestor(config, db, client)
     fast_loop = DeterministicFastLoop(config, db, client)
     app = create_dashboard_app(db, ingestor, config=config)
@@ -54,9 +56,16 @@ async def run_supervisor(config: GroundConfig) -> None:
         asyncio.create_task(fast_loop.run_forever(), name="fast_loop"),
         asyncio.create_task(server.serve(), name="dashboard"),
     ]
+    snapshot_task = asyncio.create_task(persistence.run_snapshot_loop(config), name="db_snapshot") if persistence.enabled(config) else None
     try:
         await asyncio.gather(*tasks)
     finally:
+        if snapshot_task is not None:
+            snapshot_task.cancel()
+            try:
+                await persistence.upload_snapshot(config)  # final state for the next revision
+            except Exception as exc:
+                log.warning("Final DB snapshot upload failed: %s", exc)
         await client.close()
         db.close()
 
