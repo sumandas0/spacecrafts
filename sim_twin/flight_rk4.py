@@ -350,6 +350,7 @@ def simulate_ascent(
     events: List[str] = []
     trace: List[Dict[str, Any]] = []
     booster_sep_state: Optional[Dict[str, float]] = None
+    last_g_load = 0.0  # previous-step load factor fed to telem["g_load"]
 
     def current_mass_t() -> float:
         m = payload_mass_t + vehicle.bus_dry_mass_t
@@ -424,7 +425,7 @@ def simulate_ascent(
             "atm_pressure_pa": p_amb,
             "heat_flux_wm2": heat_wm2,
             "convective_heat_wm2": heat_wm2,
-            "g_load": peak_g if step_i == 0 else telem["g_load"],
+            "g_load": last_g_load,
             "mass_t": mass_t,
             "stage_idx": stage_idx,
             "stage_fuel_t": stage_fuels[stage_idx],
@@ -559,6 +560,7 @@ def simulate_ascent(
         cd, a_ref = _ascent_cd_area(vehicle, mach, fairing_attached)
         drag_n = 0.5 * rho * v_air * v_air * cd * a_ref
         axial_g = abs(f_mag_n - drag_n * math.cos(aoa_rad)) / (mass_kg * G0_MS2)
+        last_g_load = axial_g
 
         peak_q = max(peak_q, q_pa)
         peak_mach = max(peak_mach, mach)
@@ -695,6 +697,7 @@ def simulate_booster_landing(
         fuel_t = min(st.propellant_mass_t, standalone_fuel_t)
 
     init_fuel = fuel_t
+    last_g_load = 0.0  # previous-step load factor fed to telem["g_load"]
     t = 0.0
     mem: Dict[str, Any] = {}
     peak_q = 0.0
@@ -783,6 +786,7 @@ def simulate_booster_landing(
             "atm_pressure_pa": p_amb,
             "heat_flux_wm2": heat_wm2,
             "convective_heat_wm2": heat_wm2,
+            "g_load": last_g_load,
             "mass_t": mass_t,
             "stage_idx": 0,
             "stage_fuel_t": fuel_t,
@@ -818,6 +822,7 @@ def simulate_booster_landing(
 
         drag_n = 0.5 * rho * v_surf * v_surf * cd_booster * a_ref
         total_g = math.hypot(f_mag_n, drag_n) / (mass_kg * G0_MS2)
+        last_g_load = total_g
         peak_q = max(peak_q, q_pa)
         peak_mach = max(peak_mach, mach)
         peak_g = max(peak_g, total_g)
@@ -925,6 +930,7 @@ def simulate_atmospheric_reentry(
     mem: Dict[str, Any] = {}
     chutes_deployed = False
     chute_deploy_t = -1.0
+    last_g_load = 0.0  # previous-step load factor fed to telem["g_load"]
     peak_q = 0.0
     peak_mach = 0.0
     peak_g = 0.0
@@ -977,8 +983,9 @@ def simulate_atmospheric_reentry(
         mass_kg = mass_t * 1_000.0
         local_g = body.mu_m3_s2 / (r * r)
 
-        # Automatic reefed chute deploy on dense atmospheres below 6 km & subsonic speed
-        if hs.has_chutes and not chutes_deployed and body.chute_max_mass_t > 0.0 and alt_m < 6_000.0 and v_surf < 160.0:
+        # Automatic reefed chute deploy on dense atmospheres below 6 km & subsonic speed.
+        # Chutes alone land <= chute_max_mass_t (14.0 t Earth/Venus): never deploy over-mass.
+        if hs.has_chutes and not chutes_deployed and body.chute_max_mass_t > 0.0 and mass_t <= body.chute_max_mass_t and alt_m < 6_000.0 and v_surf < 160.0:
             chutes_deployed = True
             chute_deploy_t = t
             events.append(f"T+{t:.1f}s Parachutes deployed at {alt_m:.0f} m (v={v_surf:.1f} m/s, mass={mass_t:.2f} t)")
@@ -1015,6 +1022,7 @@ def simulate_atmospheric_reentry(
             "convective_heat_wm2": q_conv,
             "radiative_heat_wm2": q_rad,
             "ablator_remaining_t": ablator_t,
+            "g_load": last_g_load,
             "mass_t": mass_t,
             "stage_fuel_t": fuel_t,
             "engine_count": n_eng,
@@ -1091,6 +1099,7 @@ def simulate_atmospheric_reentry(
 
         ar_aero, at_aero = aero_fn(r, vr, vt)
         g_load = math.hypot(ar_aero + f_r_n, at_aero + f_t_n) / (mass_kg * G0_MS2)
+        last_g_load = g_load
         peak_q = max(peak_q, q_pa)
         peak_mach = max(peak_mach, mach)
         peak_g = max(peak_g, g_load)

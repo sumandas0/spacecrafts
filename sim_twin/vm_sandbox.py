@@ -27,6 +27,7 @@ FORBIDDEN_NODES = (
     ast.Lambda,
     ast.ClassDef,
     ast.Try,
+    ast.TryStar,
     ast.With,
     ast.AsyncWith,
     ast.AsyncFor,

@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Dict, List, Optional
 
 import httpx
 
 from .config import GroundConfig
 from .db import GroundDB
+
+log = logging.getLogger("spacerace.client")
+
+RETRYABLE_STATUS = (429, 502, 503, 504)
+RETRY_DELAYS_S = (0.35, 0.8, 1.6)
 
 
 class DsnGuardBlockedError(RuntimeError):
@@ -33,24 +39,30 @@ class SpaceRaceClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _get_with_retry(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        delays = (0.35, 0.8, 1.6)
-        last_exc: Optional[Exception] = None
-        for attempt in range(len(delays) + 1):
+    async def _request_with_retry(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Retry ONLY 429/502/503/504 + transport resets; any other 4xx/5xx raises immediately (never re-sent verbatim)."""
+        for attempt in range(len(RETRY_DELAYS_S) + 1):
+            last = attempt == len(RETRY_DELAYS_S)
             try:
-                r = await self._client.get(path, params=params)
-                if r.status_code in (429, 502, 503, 504) and attempt < len(delays):
+                r = await self._client.request(method, path, **kwargs)
+            except httpx.TransportError:
+                if last:
+                    raise
+                await asyncio.sleep(RETRY_DELAYS_S[attempt])
+                continue
+            if r.status_code in RETRYABLE_STATUS and not last:
+                try:
                     ra = float(r.headers.get("Retry-After", "0") or "0")
-                    await asyncio.sleep(max(ra, delays[attempt]))
-                    continue
-                r.raise_for_status()
-                return r.json()
-            except Exception as exc:
-                last_exc = exc
-                if attempt < len(delays):
-                    await asyncio.sleep(delays[attempt])
-        assert last_exc is not None
-        raise last_exc
+                except ValueError:
+                    ra = 0.0
+                await asyncio.sleep(max(ra, RETRY_DELAYS_S[attempt]))
+                continue
+            r.raise_for_status()
+            return r
+        raise AssertionError("unreachable")
+
+    async def _get_with_retry(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return (await self._request_with_retry("GET", path, params=params)).json()
 
     # ------------------------------------------------------------------
     # Free ($0) Public & Company Discovery Endpoints
@@ -95,22 +107,8 @@ class SpaceRaceClient:
         return await self._get_with_retry("/v1/company/stream", params={"after_seq": after_seq, "limit": limit})
 
     async def mint_ws_ticket(self) -> str:
-        delays = (0.35, 0.8, 1.6)
-        last_exc: Optional[Exception] = None
-        for attempt in range(len(delays) + 1):
-            try:
-                r = await self._client.post("/v1/company/ws-ticket")
-                if r.status_code in (429, 502, 503, 504) and attempt < len(delays):
-                    await asyncio.sleep(delays[attempt])
-                    continue
-                r.raise_for_status()
-                return str(r.json()["ticket"])
-            except Exception as exc:
-                last_exc = exc
-                if attempt < len(delays):
-                    await asyncio.sleep(delays[attempt])
-        assert last_exc is not None
-        raise last_exc
+        r = await self._request_with_retry("POST", "/v1/company/ws-ticket")
+        return str(r.json()["ticket"])
 
     # ------------------------------------------------------------------
     # Cold-Recovery Snapshots (HARD DSN RATE GUARD!)
@@ -123,9 +121,12 @@ class SpaceRaceClient:
             raise DsnGuardBlockedError(reason)
         path = "/v1/company/state" if is_full else "/v1/company/telemetry"
         params = None if is_full else {"compact": 1}
-        res = await self._get_with_retry(path, params=params)
-        self.db.record_dsn_poll(path, is_full=is_full, tick=max(current_tick, int(res.get("tick", current_tick))))
-        return res
+        # Metered: ledger BEFORE sending and never retry, so a pull the server counted but whose
+        # response was lost still counts against the local quota and is never re-sent.
+        self.db.record_dsn_poll(path, is_full=is_full, tick=current_tick)
+        r = await self._client.get(path, params=params)
+        r.raise_for_status()
+        return r.json()
 
     # ------------------------------------------------------------------
     # Idempotent Action Batch Dispatch (max 64 actions/batch)
@@ -149,26 +150,10 @@ class SpaceRaceClient:
             self.db.record_dispatch(idempotency_key, workflow_id, current_tick, actions, fake)
             return fake
 
-        delays = (0.35, 0.8, 1.6)
         payload = {"idempotency_key": idempotency_key, "actions": actions}
-        last_exc: Optional[Exception] = None
-        for attempt in range(len(delays) + 1):
-            try:
-                r = await self._client.post("/v1/company/actions", json=payload)
-                if r.status_code in (429, 502, 503, 504) and attempt < len(delays):
-                    ra = float(r.headers.get("Retry-After", "0") or "0")
-                    await asyncio.sleep(max(ra, delays[attempt]))
-                    continue
-                r.raise_for_status()
-                res = r.json()
-                self.db.record_dispatch(idempotency_key, workflow_id, current_tick, actions, res)
-                return res
-            except Exception as exc:
-                last_exc = exc
-                if attempt < len(delays):
-                    await asyncio.sleep(delays[attempt])
-        assert last_exc is not None
-        raise last_exc
+        res = (await self._request_with_retry("POST", "/v1/company/actions", json=payload)).json()
+        self.db.record_dispatch(idempotency_key, workflow_id, current_tick, actions, res)
+        return res
 
     # ------------------------------------------------------------------
     # Metered HITL Stands — STRICTLY ZERO AUTO-RETRY ON TRANSPORT RESET!

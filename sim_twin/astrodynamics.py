@@ -208,6 +208,7 @@ def kepler_state_km_kms(
     x_p = a * (cos_e - ecc)
     y_p = a * sqrt_1me2 * sin_e
 
+    mu_km3_s2 = MU_SUN_KM3_S2 if (mu_km3_s2 is None and str(elem.get("parent", "")).lower() == "sun") else mu_km3_s2
     if mu_km3_s2 is None:
         if period_h > 0.0:
             # Derive effective mu from Kepler's 3rd law: T = 2*pi*sqrt(a^3 / mu)
@@ -246,15 +247,25 @@ def propagate_catalog_node_km_kms(
     node_id: str,
     tick: float,
 ) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """Propagate any live /v1/catalog node into heliocentric J2000 ecliptic (r_km, v_kms)."""
+    """Propagate a live /v1/catalog node into heliocentric J2000 ecliptic (r_km, v_kms).
+
+    Raises ValueError when the parent chain cannot be resolved to the Sun from catalog nodes
+    (live `earth`/`moon` are self-parented surface sites; `jupiter` and the L-points are not
+    nodes), instead of silently returning parent-relative coordinates."""
     node = nodes_by_id[node_id]
     oe = node.get("orbital_elements")
     if not oe:
         return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
     r_local, v_local = kepler_state_km_kms(oe, tick)
     parent = str(oe.get("parent", "sun")).lower()
-    if parent == "sun" or parent == node_id or parent not in nodes_by_id:
+    if parent == "sun":
         return r_local, v_local
+    par_oe = (nodes_by_id.get(parent) or {}).get("orbital_elements") or {}
+    if parent == node_id or not par_oe or str(par_oe.get("parent", "sun")).lower() == parent:
+        raise ValueError(
+            f"Cannot propagate node '{node_id}' heliocentrically: parent '{parent}' has no "
+            "heliocentric orbital elements in the catalog (state would be parent-relative)"
+        )
     r_par, v_par = propagate_catalog_node_km_kms(nodes_by_id, parent, tick)
     return _v_add(r_par, r_local), _v_add(v_par, v_local)
 
@@ -356,6 +367,11 @@ def oberth_burn_ms(v_inf_kms: float, mu_body_km3_s2: float, r_park_km: float) ->
     v_circ = math.sqrt(mu_body_km3_s2 / r_park_km)
     v_esc = math.sqrt(2.0) * v_circ
     return (math.sqrt(v_inf_kms * v_inf_kms + v_esc * v_esc) - v_circ) * 1_000.0
+
+
+def hohmann_tof_hours(mu_km3_s2: float, r1_km: float, r2_km: float) -> float:
+    """Half-period of the Hohmann ellipse between two circular radii around the same primary (hours)."""
+    return math.pi * math.sqrt(((r1_km + r2_km) / 2.0) ** 3 / mu_km3_s2) / 3_600.0
 
 
 def tsiolkovsky_propellant_t(m_dry_and_payload_t: float, dv_ms: float, isp_vac_s: float) -> float:

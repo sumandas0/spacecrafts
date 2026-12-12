@@ -413,8 +413,12 @@ class GroundDB:
         }
 
     def recent_receipts(self, since_seq: int = 0, limit: int = 50) -> List[Dict[str, Any]]:
+        # seq restarts at 0 on every stream_epoch: only the current epoch's receipts are comparable to since_seq
         rows = self.conn.execute(
-            "SELECT * FROM action_receipts WHERE seq > ? ORDER BY seq ASC LIMIT ?", (since_seq, limit)
+            """SELECT * FROM action_receipts
+               WHERE stream_epoch = (SELECT stream_epoch FROM stream_cursor WHERE id = 1) AND seq > ?
+               ORDER BY seq ASC LIMIT ?""",
+            (since_seq, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 

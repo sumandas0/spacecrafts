@@ -30,6 +30,7 @@ def test_forbidden_vm_syntax_rejected() -> None:
         "def step(telem, mem):\n    f = lambda x: x + 1\n    return {}\n",
         "def step(telem, mem):\n    return {'a': telem['apoapsis_m']}\n",
         "def step(telem, mem):\n    x = 2\n    x **= 3\n    return {}\n",
+        "def step(telem, mem):\n    try:\n        return {}\n    except* Exception:\n        return {}\n",
     ]
     for src in bad_samples:
         issues = lint_vm_source(src, expected_entry="step")

@@ -33,10 +33,11 @@ class StreamIngestor:
         while not self._stop.is_set():
             page = await self.client.stream_page(after_seq=cursor, limit=1000)
             srv_epoch = int(page.get("stream_epoch", epoch))
-            for pkt in page.get("packets", []):
+            pkts = page.get("packets", [])
+            for pkt in pkts:
                 cursor = max(cursor, self.db.persist_packet(srv_epoch, pkt))
                 self.packets_ingested += 1
-            if not page.get("has_more"):
+            if not pkts or not page.get("has_more"):  # empty page = no cursor progress; never spin
                 return cursor
         return cursor
 
@@ -50,7 +51,8 @@ class StreamIngestor:
                 ws_endpoint = f"{self.config.ws_url}/ws/company/stream?ticket={ticket}&after_seq={last_seq}"
                 log.info("Connecting WS stream (epoch=%d, after_seq=%d)", epoch, last_seq)
 
-                async with websockets.connect(ws_endpoint, ping_interval=20, ping_timeout=20) as ws:
+                # max_size=None: a flight_playback frame (telemetry + booster_telemetry) can exceed the 1 MiB default
+                async with websockets.connect(ws_endpoint, ping_interval=20, ping_timeout=20, max_size=None) as ws:
                     self.connected = True
                     backoff = 0.5
 
@@ -66,7 +68,12 @@ class StreamIngestor:
                             srv_tick = int(msg.get("current_tick", 0))
                             evicted = msg.get("buffer_evicted_before_seq")
 
-                            if srv_epoch != epoch or srv_latest < last_seq:
+                            if self.db.get_cursor() == (0, 0, 0):
+                                # Fresh DB: adopt the server epoch at $0 (no metered snapshot); this socket was
+                                # opened with after_seq=0, so the server replays the whole retained ring.
+                                epoch, last_seq = srv_epoch, 0
+                                self.db.set_cursor(epoch, 0, srv_tick)
+                            elif srv_epoch != epoch or srv_latest < last_seq:
                                 log.warning(
                                     "Stream epoch reset detected (%d->%d, latest=%d < %d); resyncing",
                                     epoch, srv_epoch, srv_latest, last_seq,
@@ -78,8 +85,10 @@ class StreamIngestor:
                                     self.db.kv_set("last_cold_state", snap)
                                 except DsnGuardBlockedError as exc:
                                     log.warning("Skipped cold resync due to DSN guard: %s", exc)
-                                last_seq = await self.backfill_http(epoch, 0)
-                            elif evicted is not None and int(evicted) > last_seq:
+                                # This socket was opened with the stale after_seq: reconnect immediately
+                                # (fresh ticket, after_seq=0, no backoff) to replay the new epoch.
+                                break
+                            elif evicted is not None and int(evicted) > last_seq + 1:
                                 self.dropped_gaps += 1
                                 log.warning("Server evicted packets before seq=%s (cursor=%d)", evicted, last_seq)
                                 try:

@@ -1,7 +1,7 @@
 """Physics regression tests verifying 100% pass across all 5 flight phases and all 7 site hazards."""
 from pathlib import Path
 
-from sim_twin.flight_rk4 import run_monte_carlo_sweep, simulate_orbital_docking
+from sim_twin.flight_rk4 import run_monte_carlo_sweep, simulate_atmospheric_reentry, simulate_orbital_docking
 from sim_twin.site_thermal import run_all_site_scenarios
 from sim_twin.vm_sandbox import SpaceRaceVM
 from sim_twin.vehicles import (
@@ -60,6 +60,13 @@ def test_all_five_flight_phases_pass_100_percent_dispersion() -> None:
 
     r_dock = run_monte_carlo_sweep("orbital_docking", {"script": dck}, num_seeds=30)
     assert r_dock["pass_rate"] == 1.0
+
+
+def test_over_mass_capsule_cannot_land_on_chutes_alone() -> None:
+    ree = (FLIGHT_SW / "reentry_lifting.py").read_text(encoding="utf-8")
+    # 12 t payload -> ~16 t at chute altitude (> 14.0 t Earth chute limit), no retro fuel
+    res = simulate_atmospheric_reentry(zero_g_return_capsule_14t(), ree, payload_mass_t=12.0, fuel_fraction=0.0)
+    assert not res.success, f"Over-14 t chute-only capsule must not pass locally: {res.diagnostic}"
 
 
 def test_all_seven_site_autonomy_hazard_scenarios_survive() -> None:

@@ -28,6 +28,7 @@ class DeterministicFastLoop:
         self._stop = asyncio.Event()
         self._last_processed_tick: int = -1
         self._last_receipt_seq: int = 0
+        self._receipt_epoch: int = -1
         self.day0_plan: Optional[Dict[str, Any]] = None
 
     def stop(self) -> None:
@@ -127,7 +128,10 @@ class DeterministicFastLoop:
             return
         self._last_processed_tick = tick
 
-        # 1. Process newly arrived verified receipts
+        # 1. Process newly arrived verified receipts (seq restarts at 0 on every stream_epoch reset)
+        epoch = self.db.get_cursor()[0]
+        if epoch != self._receipt_epoch:
+            self._receipt_epoch, self._last_receipt_seq = epoch, 0
         new_receipts = self.db.recent_receipts(since_seq=self._last_receipt_seq, limit=100)
         for rec in new_receipts:
             self._last_receipt_seq = max(self._last_receipt_seq, int(rec["seq"]))
