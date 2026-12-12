@@ -141,7 +141,8 @@ class DeterministicFastLoop:
                 "heatshield": {"diameter_m": 5.2, "ablator_mass_t": 2.5, "lift_to_drag": 0.5, "has_chutes": True},
                 "cargo_capacity_t": 10.0,
             },
-            {"kind": "register_blueprint", "name": "bp_leo_shipyard_hub_v1", "frame": "frame_shipyard", "modules": ["shipyard_core", "solar_array", "solar_array", "radiator", "battery_bank"]},
+            {"kind": "register_blueprint", "name": "bp_leo_shipyard_hub_v1", "frame": "frame_orbital", "modules": ["shipyard_core", "solar_array", "solar_array", "radiator", "battery_bank"]},
+            {"kind": "register_blueprint", "name": "bp_llo_shipyard_earth_v1", "frame": "frame_orbital", "modules": ["shipyard_core", "solar_array", "solar_array", "radiator", "battery_bank"]},
             {"kind": "register_blueprint", "name": "bp_ff_spares_fabricator", "frame": "frame_orbital", "modules": ["fabricator", "solar_array", "solar_array", "radiator", "battery_bank"]},
             {"kind": "register_blueprint", "name": "bp_lunar_south_pole_isru_mk1", "frame": "frame_static", "modules": ["extractor", "processor", "fabricator", "mass_driver", "solar_array", "solar_array", "battery_bank", "radiator", "comms_relay"]},
         ]

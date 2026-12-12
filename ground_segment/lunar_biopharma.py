@@ -41,7 +41,7 @@ TUG_36T_BLUEPRINT = "bp_cislunar_tug_36t"
 LUNAR_ISRU_BLUEPRINT = "bp_lunar_south_pole_isru_mk1"
 LUNAR_CAPSULE_BLUEPRINT = "bp_lunar_return_capsule_v1"
 FABRICATOR_BLUEPRINT = "bp_ff_spares_fabricator"
-SHIPYARD_BLUEPRINT = "bp_leo_shipyard_hub_v1"
+SHIPYARD_BLUEPRINT = "bp_llo_shipyard_earth_v1"
 
 SITE_FDIR_PROGRAM = "site_fdir_overclock_v3"
 ASCENT_PROGRAM = "ascent_universal_v1"
@@ -86,8 +86,8 @@ def solve_cislunar_transfer(origin: str, destination: str, depart_tick: int) -> 
             "destination": destination,
             "depart_tick": int(depart_tick),
             "tof_hours": TLI_TOF_HOURS,
-            "transfer_mode": "hohmann",
-            "est_dv_ms": 4_612.0,
+            "transfer_mode": "low_energy",
+            "est_dv_ms": 4_150.0,
         }
     if origin == LLO_HUB and destination.startswith("earth"):
         return {
@@ -268,6 +268,48 @@ class LunarBiopharmaGuild:
             elif wf["kind"] == "auto_llo_capsule_bootstrap":
                 await advance_unless_held(self.db, self._advance_capsule_bootstrap, wf, telem, new_receipts)
 
+        # 1a. Auto-deploy any already-delivered LLO shipyard kit (e.g. kit-47014) once a tug arrives at llo_depot!
+        if not self._has_llo_shipyard(telem):
+            llo_tugs = self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("tug",))
+            if llo_tugs:
+                key = f"lunar:llo-auto-deploy-yard:{tick // 8}"
+                if not self.db.has_dispatched(key):
+                    await self.client.dispatch_actions(
+                        key,
+                        [
+                            {"kind": "deploy_kit", "kit_id": "kit_lloyard_5716", "label": "llo_shipyard_1"},
+                            {"kind": "bind_site_autonomy", "assembly_id": "llo_shipyard_1", "program_id": SITE_FDIR_PROGRAM},
+                            {"kind": "set_policy", "assembly_id": "llo_shipyard_1", "recipe": "zero_g_biopharma", "enabled": True, "duty_cycle": 1.48 if self.config.enable_site_overclock else 1.0},
+                        ],
+                        workflow_id="lunar-llo-auto-yard",
+                        current_tick=tick,
+                    )
+
+        # 1a2. In BIOPHARMA_ONLY mode, if debt is 0 and cash < $2.1M while bootstrapping Lunar ISRU,
+        # draw a one-time $1.0M Venture Credit bridge so the $1.0M Fortress guard stays intact and ISRU launches fire!
+        if (
+            os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes")
+            and not self._has_lunar_isru(telem)
+            and float(telem.get("credit_debt", 0.0) or 0.0) < 1.0
+            and float(telem.get("cash_usd", 0.0) or 0.0) < 2_100_000.0
+            and self.config.growth_debt_cap_usd >= 1_000_000.0
+        ):
+            bridge_key = "lunar:biopharma-bridge-credit:v1"
+            if not self.db.has_dispatched(bridge_key):
+                await self.client.dispatch_actions(
+                    bridge_key,
+                    [{"kind": "draw_credit", "amount": 1_000_000.0}],
+                    workflow_id="lunar-bridge-credit",
+                    current_tick=tick,
+                )
+                self.db.log_agent_decision(
+                    tick,
+                    "lunar_biopharma",
+                    "biopharma_bridge_credit",
+                    "Drew $1.0M Venture Credit bridge to keep $1.0M Fortress intact and fire Lunar Biopharma ISRU bootstrap immediately!",
+                    {"cash_usd": telem.get("cash_usd")},
+                )
+
         # 1b. Self-start from zero: if no llo_shipyard exists yet, bootstrap llo_shipyard_1 at llo_depot first!
         if not spawn_hold and not active_wfs and not self._has_llo_shipyard(telem):
             await self._maybe_spawn_llo_shipyard_bootstrap(telem)
@@ -357,7 +399,7 @@ class LunarBiopharmaGuild:
             return
         if not self._staging_orbit_ok():
             return
-        if not self._treasury_allows_spend(telem, 900_000.0, buffer_usd=100_000.0):
+        if not self._treasury_allows_spend(telem, 485_000.0, buffer_usd=50_000.0):
             return
         if not self._fleet_health_ok(telem):
             return
@@ -1494,10 +1536,10 @@ class LunarBiopharmaGuild:
                 self._last_llo_policy_tick = tick
                 self.db.kv_set("lunar_last_llo_policy_tick", tick)
 
-        # 2. Fabricate $0-cash bp_lunar_return_capsule_v1 at llo_shipyard_1 whenever < 2 capsules sit ready at LLO
-        if shipyards and fabricators and len(capsules) < 2 and tick - self._last_capsule_fab_tick >= 16:
+        # 2. Fabricate $0-cash bp_lunar_return_capsule_v1 at llo_shipyard_1 whenever < 3 capsules sit ready at LLO
+        if shipyards and fabricators and len(capsules) < 3 and tick - self._last_capsule_fab_tick >= 10:
             cap_lbl = f"llo_return_cap_{tick}"
-            key = f"lunar:llo-fab-cap:{tick // 16}"
+            key = f"lunar:llo-fab-cap:{tick // 10}"
             if not self.db.has_dispatched(key):
                 actions = [
                     {
@@ -1516,8 +1558,28 @@ class LunarBiopharmaGuild:
                 self._last_capsule_fab_tick = tick
                 self.db.kv_set("lunar_last_capsule_fab_tick", tick)
 
-        # 3. Dispatch Direct Lunar Return capsule every 17 ticks (0.45 t/t * 17t = 7.65t biopharma = $1.7M/drop!)
-        if capsules and tick - self._last_capsule_launch_tick >= 17:
+        # 2b. Scale to 3x $0-cash shipyards at llo_depot for 200k-325k+/tick Zero-G Biopharma monopoly!
+        if shipyards and fabricators and len(shipyards) < 3 and len(capsules) >= 1 and (tick % 20 == 0):
+            sy_lbl = f"llo_shipyard_{len(shipyards) + 1}_{tick}"
+            key = f"lunar:llo-scale-sy:{len(shipyards)}:{tick // 20}"
+            if not self.db.has_dispatched(key):
+                actions = [
+                    {
+                        "kind": "build_assembly",
+                        "blueprint_id": SHIPYARD_BLUEPRINT,
+                        "node_id": LLO_HUB,
+                        "use_local_fabrication": True,
+                        "label": sy_lbl,
+                        "packed": False,
+                        "insured": False,
+                    },
+                    {"kind": "bind_site_autonomy", "assembly_id": sy_lbl, "program_id": SITE_FDIR_PROGRAM},
+                    {"kind": "set_policy", "assembly_id": sy_lbl, "recipe": "zero_g_biopharma", "enabled": True, "duty_cycle": 1.48 if self.config.enable_site_overclock else 1.0},
+                ]
+                await self.client.dispatch_actions(key, actions, workflow_id="lunar-llo-scale", current_tick=tick)
+
+        # 3. Dispatch Direct Lunar Return capsule every 10 ticks (up to 3x shipyards -> 200k-325k+/tick!)
+        if capsules and tick - self._last_capsule_launch_tick >= 10:
             cap = capsules[0]
             cap_id = str(cap["assembly_id"])
             tei_plan = solve_cislunar_transfer(LLO_HUB, home_pad, tick)
@@ -1526,7 +1588,7 @@ class LunarBiopharmaGuild:
             lox_q = self._clamped_qty("lox", 4.71, tick, min_t=2.5)
             lh2_q = self._clamped_qty("lh2", 0.79, tick, min_t=0.4)
             tei_total = min(5.5, lox_q / HYDROLOX_LOX_FRAC, lh2_q / HYDROLOX_LH2_FRAC) if (lox_q > 0 and lh2_q > 0) else 0.0
-            key = f"lunar:llo-return:{tick // 17}"
+            key = f"lunar:llo-return:{tick // 10}"
             if payload_t >= 2.0 and tei_total >= 3.4 and not self.db.has_dispatched(key):
                 actions = [
                     {"kind": "bind_flight_software", "assembly_id": cap_id, "phase": "atmospheric_reentry", "program_id": REENTRY_PROGRAM},

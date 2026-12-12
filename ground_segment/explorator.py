@@ -406,6 +406,10 @@ class ExploratorGuild:
         if station_count >= 64:
             return
 
+        # BIOPHARMA_ONLY mode: reserve 100% of cash, boosters, and pad leases exclusively for Lunar Zero-G Biopharma!
+        if os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes"):
+            return
+
         # 3. Priority #1.5: Sustainable geo_ring 2.4x Beamed Power Compounder (1.00 coupling x 0.98 sun!)
         #    Pre-timed to launch 6..14 ticks before an exact 3D Lambert transfer window (minimal LH2 boiloff).
         if beam_price >= GEO_BEAMER_MIN_PRICE_USD_PER_MWH and not active_geo:

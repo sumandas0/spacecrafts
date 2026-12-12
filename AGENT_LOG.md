@@ -974,3 +974,11 @@
   - Merged PR #14 cleanly onto `main` (`8bff121`), fixed `export.py` flight_sw/FDIR bindings, added `fast_loop.py` epoch receipt cursor reset + `AUTO_SEED_COMPANY`, added `lunar_biopharma.py` dynamic spaceport azimuth (`38.4°` Malindi / `49.25°` Mojave) + `auto_llo_shipyard_bootstrap` (self-start from zero!) + `LUNAR_ALLOW_KESSLER_TRANSIT`, and updated `deploy_azure.sh` with isolated `DB_SNAPSHOT_BLOB=ground_segment_co36901.db`, `ENABLE_DURABLE_SWARM=true`, `DURABLE_ALLOW_SPEND=true`, `ENABLE_SELF_IMPROVE=true`.
   - Deployed `v20261212225346` to `spacerace-ground-segment` (`--min-replicas 1 --max-replicas 1`): `/status` healthy, `active_workflows=2`, `safety_net` all clear, `stream_epoch=12`.
 - **Status:** `RELEASED`
+
+
+### [2026-12-12 15:08] `antigravity-1` — `CLAIM`
+- **Task:** Tune autonomous agents for 100% Zero-G Biopharma focus (`200k+/tick` target): `BIOPHARMA_ONLY=true` in `explorator.py`, Earth-buildable `bp_llo_shipyard_earth_v1` (`frame_orbital`) + `low_energy` TLI + auto-deploy staged LLO yard + multi-shipyard LLO scaling (`2x` `shipyard_core` = `$217k/tick`!) in `lunar_biopharma.py`, non-global-quarantine learned rules in `learned_rules.json`, push & deploy to Azure.
+- **Files:** `ground_segment/explorator.py`, `ground_segment/lunar_biopharma.py`, `ground_segment/fast_loop.py`, `ground_segment/learned_rules.json`, `deploy_azure.sh`, `AGENT_LOG.md`
+- **Locks:** `SHARED_CORE`, `GIT_OPS`, `AZURE_DEPLOY`
+- **Details:** User explicitly directed tuning agents to go Biopharma-only (`200k+/tick` target) and deploying.
+- **Status:** `IN_PROGRESS`

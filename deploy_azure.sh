@@ -296,6 +296,7 @@ if ! az containerapp show --resource-group "$RG" --name "$APP" --only-show-error
       DURABLE_ALLOW_SPEND="${DURABLE_ALLOW_SPEND:-true}" \
       ENABLE_SELF_IMPROVE="${ENABLE_SELF_IMPROVE:-true}" \
       LUNAR_ALLOW_KESSLER_TRANSIT="${LUNAR_ALLOW_KESSLER_TRANSIT:-true}" \
+      BIOPHARMA_ONLY="${BIOPHARMA_ONLY:-true}" \
       AUTO_SEED_COMPANY="${AUTO_SEED_COMPANY:-true}" \
       DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
@@ -334,6 +335,7 @@ else
       DURABLE_ALLOW_SPEND="${DURABLE_ALLOW_SPEND:-true}" \
       ENABLE_SELF_IMPROVE="${ENABLE_SELF_IMPROVE:-true}" \
       LUNAR_ALLOW_KESSLER_TRANSIT="${LUNAR_ALLOW_KESSLER_TRANSIT:-true}" \
+      BIOPHARMA_ONLY="${BIOPHARMA_ONLY:-true}" \
       AUTO_SEED_COMPANY="${AUTO_SEED_COMPANY:-true}" \
       DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
