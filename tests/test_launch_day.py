@@ -112,3 +112,52 @@ async def test_step3_blocks_launch_without_hitl_go_gate(tmp_path: Path, monkeypa
     monkeypatch.setattr(launch_day, "ENV_FILE", tmp_path / ".env")
     rc = await launch_day.cmd_step3(launch_day.build_parser().parse_args(["step3"]))
     assert rc == 2  # Refused to launch without Step 2 GO gate!
+
+
+def test_comms_delay_queued_commands_and_3tier_blackout_health(tmp_path: Path) -> None:
+    from ground_segment.db import GroundDB, parse_assembly_comms_health
+
+    db = GroundDB(str(tmp_path / "comms.db"))
+    try:
+        # 1. Persist a light-lagged / off-pass command_queued packet
+        db.persist_packet(0, {
+            "seq": 10,
+            "tick": 100,
+            "kind": "command_queued",
+            "data": {
+                "command_id": "cmd-mars-01",
+                "target_node": "mars",
+                "queued_tick": 100,
+                "queued_for_pass_tick": 104,
+                "execute_tick": 105,
+            },
+        })
+        assert db.has_inflight_command("mars", current_tick=103) is True
+        assert db.has_inflight_command("mars", current_tick=107) is True  # inside +2 grace ticks
+        assert db.has_inflight_command("mars", current_tick=108) is False
+
+        # 2. Once execution action_receipt arrives, command is marked EXECUTED
+        db.persist_packet(0, {
+            "seq": 11,
+            "tick": 105,
+            "kind": "action_receipt",
+            "data": {
+                "ok": True,
+                "command_id": "cmd-mars-01",
+                "summary": "Mars lander deployed",
+                "execute_tick": 105,
+            },
+        })
+        assert db.has_inflight_command("mars", current_tick=105) is False
+
+        # 3. Verify 3-tier comms health parser never false-panics on blackout or beacon
+        hg = parse_assembly_comms_health({"assembly_id": "a1", "node_id": "leo_return", "link_tier": "high_gain_pass", "health": 0.98, "has_fault": False})
+        assert hg["comms_state"] == "HIGH_GAIN" and hg["needs_attention"] is False
+
+        bc = parse_assembly_comms_health({"assembly_id": "a2", "node_id": "shackleton_rim", "link_tier": "low_rate_beacon", "alive": True, "health_bucket": "nominal", "power_ok": True, "fault_flag": False, "next_pass_tick": 109})
+        assert bc["comms_state"] == "BEACON" and bc["health"] == 0.95 and bc["needs_attention"] is False
+
+        bo = parse_assembly_comms_health({"assembly_id": "a3", "node_id": "farside_relay", "link_tier": "occluded_blackout", "status": "blackout", "next_pass_tick": 120})
+        assert bo["comms_state"] == "BLACKOUT" and bo["health"] is None and bo["needs_attention"] is False
+    finally:
+        db.close()

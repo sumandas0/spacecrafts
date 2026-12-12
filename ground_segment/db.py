@@ -88,6 +88,9 @@ class GroundDB:
                     ),
                 )
             elif kind == "action_receipt":
+                cmd_id = data.get("command_id")
+                q_pass_tick = data.get("queued_for_pass_tick")
+                exec_tick = data.get("execute_tick")
                 self.conn.execute(
                     """INSERT OR IGNORE INTO action_receipts
                        (stream_epoch, seq, tick, ok, summary, created_id, command_id, execute_tick, payload_json)
@@ -99,11 +102,60 @@ class GroundDB:
                         1 if data.get("ok") else 0,
                         str(data.get("summary", "")),
                         data.get("created_id"),
-                        data.get("command_id"),
-                        data.get("execute_tick"),
+                        cmd_id,
+                        exec_tick,
                         payload_str,
                     ),
                 )
+                if cmd_id:
+                    if q_pass_tick is not None and exec_tick is not None and int(exec_tick) > tick:
+                        self.conn.execute(
+                            """INSERT INTO queued_commands
+                               (command_id, target_node, queued_tick, queued_for_pass_tick, execute_tick, status, summary, updated_tick)
+                               VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?)
+                               ON CONFLICT(command_id) DO UPDATE SET
+                                 queued_for_pass_tick = excluded.queued_for_pass_tick,
+                                 execute_tick = excluded.execute_tick,
+                                 summary = excluded.summary,
+                                 updated_tick = excluded.updated_tick""",
+                            (
+                                str(cmd_id),
+                                str(data.get("target_node", "")),
+                                tick,
+                                int(q_pass_tick),
+                                int(exec_tick),
+                                str(data.get("summary", "")),
+                                tick,
+                            ),
+                        )
+                    else:
+                        self.conn.execute(
+                            """UPDATE queued_commands
+                               SET status = 'EXECUTED', summary = ?, updated_tick = ?
+                               WHERE command_id = ?""",
+                            (str(data.get("summary", "")), tick, str(cmd_id)),
+                        )
+            elif kind == "command_queued":
+                cmd_id = data.get("command_id")
+                if cmd_id:
+                    self.conn.execute(
+                        """INSERT INTO queued_commands
+                           (command_id, target_node, queued_tick, queued_for_pass_tick, execute_tick, status, updated_tick)
+                           VALUES (?, ?, ?, ?, ?, 'QUEUED', ?)
+                           ON CONFLICT(command_id) DO UPDATE SET
+                             target_node = excluded.target_node,
+                             queued_for_pass_tick = excluded.queued_for_pass_tick,
+                             execute_tick = excluded.execute_tick,
+                             updated_tick = excluded.updated_tick""",
+                        (
+                            str(cmd_id),
+                            str(data.get("target_node", "")),
+                            int(data.get("queued_tick", tick)),
+                            int(data.get("queued_for_pass_tick", tick)),
+                            int(data.get("execute_tick", tick)),
+                            tick,
+                        ),
+                    )
             elif kind == "recon_geoscan":
                 for cell in data.get("cells", []):
                     self.conn.execute(
@@ -377,3 +429,63 @@ class GroundDB:
     def packet_counts(self) -> Dict[str, int]:
         rows = self.conn.execute("SELECT kind, COUNT(*) AS cnt FROM stream_packets GROUP BY kind").fetchall()
         return {r["kind"]: int(r["cnt"]) for r in rows}
+
+    def active_queued_commands(self, current_tick: int, grace_ticks: int = 2) -> List[Dict[str, Any]]:
+        """Return store-and-forward commands still awaiting pass uplink or light-lag execution."""
+        rows = self.conn.execute(
+            """SELECT * FROM queued_commands
+               WHERE status = 'QUEUED' AND execute_tick + ? >= ?
+               ORDER BY execute_tick ASC""",
+            (grace_ticks, current_tick),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_inflight_command(self, target_node: str, current_tick: int, grace_ticks: int = 2) -> bool:
+        """Prevent duplicate resends while a remote command is queued for pass/light-time execution."""
+        row = self.conn.execute(
+            """SELECT 1 FROM queued_commands
+               WHERE target_node = ? AND status = 'QUEUED' AND execute_tick + ? >= ?
+               LIMIT 1""",
+            (target_node, grace_ticks, current_tick),
+        ).fetchone()
+        return row is not None
+
+
+def parse_assembly_comms_health(asm: Dict[str, Any]) -> Dict[str, Any]:
+    """3-Tier comms-aware telemetry normalizer (high_gain_pass | low_rate_beacon | occluded_blackout).
+    Prevents Mechanics from mistaking blackout/beacon packets for a 0.0-health wreck!"""
+    tier = str(asm.get("link_tier", "high_gain_pass"))
+    base = {
+        "assembly_id": str(asm.get("assembly_id", "")),
+        "node_id": str(asm.get("node_id", "")),
+        "link_tier": tier,
+        "next_pass_tick": asm.get("next_pass_tick"),
+    }
+    if tier == "occluded_blackout" or asm.get("status") == "blackout":
+        return {
+            **base,
+            "comms_state": "BLACKOUT",
+            "health": None,
+            "needs_attention": False,  # Rely on zero-lag onboard step_site; never false-quarantine!
+            "has_fault": False,
+        }
+    if tier == "low_rate_beacon":
+        bucket = str(asm.get("health_bucket", "nominal")).lower()
+        est_health = {"nominal": 0.95, "degraded": 0.75, "critical": 0.40}.get(bucket, 0.90)
+        fault = bool(asm.get("fault_flag", False)) or not bool(asm.get("power_ok", True)) or not bool(asm.get("alive", True))
+        return {
+            **base,
+            "comms_state": "BEACON",
+            "health": est_health if bool(asm.get("alive", True)) else 0.0,
+            "needs_attention": fault or bucket != "nominal",
+            "has_fault": fault,
+        }
+    h = float(asm.get("health", 1.0))
+    fault = bool(asm.get("has_fault", False))
+    return {
+        **base,
+        "comms_state": "HIGH_GAIN",
+        "health": h,
+        "needs_attention": fault or h < 0.90,
+        "has_fault": fault,
+    }

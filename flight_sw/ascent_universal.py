@@ -12,9 +12,9 @@ def compute_apsides(telem):
     disc = 1.0 + (2.0 * energy * ang_mom * ang_mom) / (mu * mu)
     ecc = math.sqrt(disc) if disc > 0.0 else 0.0
     if energy >= -1e-6:
-        return (1e12, r - r_body, ecc)
+        return [1e12, r - r_body, ecc]
     sma = -mu / (2.0 * energy)
-    return (sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc)
+    return [sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc]
 
 
 def step(telem, mem):
@@ -52,7 +52,10 @@ def step(telem, mem):
         atm_top = 0.0
         target_apo = max(min_safe_peri + 10000.0, target_alt)
 
-    apo, peri, ecc = compute_apsides(telem)
+    aps = compute_apsides(telem)
+    apo = aps[0]
+    peri = aps[1]
+    ecc = aps[2]
 
     # 1. Explicit SECO strictly inside valid orbit envelope (no auto-SECO on server!)
     if peri >= min_safe_peri and ecc < 0.16 and apo < 3.6 * target_alt:

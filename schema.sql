@@ -162,3 +162,16 @@ CREATE TABLE IF NOT EXISTS agent_decisions (
     details_json  TEXT    NOT NULL DEFAULT '{}',
     created_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Store-and-forward deep-space & off-pass command queue (light-lag & pass-window tracking)
+CREATE TABLE IF NOT EXISTS queued_commands (
+    command_id           TEXT    PRIMARY KEY,
+    target_node          TEXT    NOT NULL,
+    queued_tick          INTEGER NOT NULL,
+    queued_for_pass_tick INTEGER NOT NULL,
+    execute_tick         INTEGER NOT NULL,
+    status               TEXT    NOT NULL DEFAULT 'QUEUED', -- 'QUEUED' | 'EXECUTED' | 'CANCELLED'
+    summary              TEXT    NOT NULL DEFAULT '',
+    updated_tick         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_queued_commands_node_status ON queued_commands(target_node, status);

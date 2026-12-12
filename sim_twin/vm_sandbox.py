@@ -38,6 +38,7 @@ FORBIDDEN_NODES = (
     ast.Assert,
     ast.Yield,
     ast.YieldFrom,
+    ast.Tuple,
 )
 FORBIDDEN_CMP_OPS = (ast.Is, ast.IsNot)
 FORBIDDEN_AUG_OPS = (ast.FloorDiv, ast.Mod, ast.Pow, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)

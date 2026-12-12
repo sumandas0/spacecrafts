@@ -177,11 +177,15 @@ class SpaceRaceClient:
     async def run_flight_hitl(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """$2,000/run stateless 0.5s RK4 HITL flight qualification (NEVER auto-retried)."""
         r = await self._client.post("/v1/company/test-stand/flight", json=payload, timeout=60.0)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            log.error("Flight HITL HTTP %d: %s", r.status_code, r.text)
+            raise RuntimeError(f"Flight HITL HTTP {r.status_code}: {r.text}")
         return r.json()
 
     async def run_autonomy_hitl(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """$750/run stateless step_site HITL qualification (NEVER auto-retried)."""
         r = await self._client.post("/v1/company/test-stand/autonomy", json=payload, timeout=45.0)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            log.error("Autonomy HITL HTTP %d: %s", r.status_code, r.text)
+            raise RuntimeError(f"Autonomy HITL HTTP {r.status_code}: {r.text}")
         return r.json()
