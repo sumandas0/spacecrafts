@@ -465,3 +465,10 @@
 - **Locks:** `GIT_OPS` (held for one push; released)
 - **Details:** Receipts are matched only after the send (and never twice); workflow ids count attempts, not ticks, and grants and sends are checkpointed at once; failed bids back off and stop after 3 attempts, crashing workflows fail after 5 ticks, granted workflows get a deadline. 6 new tests fail on `main` and pass here; full suite 127 passed offline.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:48] `claude-advisory` — `DONE`
+- **Task:** Added explorer agents (advisory) to the PR #14 branch: one per region (Earth orbit, Moon, Mars, inner system, asteroids, Jupiter), each ranking destinations by reach, time left after arrival, sunlight, collision risk and hub prices. Catalog is read through the hosted MCP server (`get_catalog`, free).
+- **Files:** `ground_segment/advisors/explorer.py` (new), `tools/explore.py` (new), `tests/test_explorer.py` (new), `README.md` (two usage lines); all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** Uses `ground_segment/trajectory.py` read-only. Also runnable as a durable workflow (`frontier_sweep`), not wired. Full suite 133 passed offline. Live runs used only free reads; no actions, no metered calls.
+- **Status:** `RELEASED`
