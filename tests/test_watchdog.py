@@ -102,6 +102,10 @@ def test_failed_receipts_events_debris_treasury_and_staleness() -> None:
 
     assert _codes(evaluate_stream([])) == ["no_telemetry"]
 
+    rud = evaluate_stream([_pulse(1, 1624, [_asm()]), {"seq": 2, "tick": 1624, "kind": "event", "data": {
+        "severity": "alert", "category": "rud", "message": "RUD · tanker DESTROYED: PLANE-CHANGE FUEL EXHAUSTED"}}])
+    assert ("critical", "event_rud") in {(a.severity, a.code) for a in rud}
+
 
 def test_repeated_failures_collapse_and_normal_sawtooth_is_quiet() -> None:
     packets = [_pulse(i * 10, 1030 + i, [_asm(health=0.97 - 0.003 * i)]) for i in range(16)]

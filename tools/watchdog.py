@@ -133,7 +133,7 @@ def evaluate_stream(
             if m:
                 conjunctions[m.group(1)] = conjunctions.get(m.group(1), 0) + 1
             sev = str(data.get("severity", "info")).lower()
-            if sev in ("warning", "critical", "error"):
+            if sev in ("warning", "critical", "error", "alert"):  # the server uses "alert" for a lost vehicle (RUD)
                 alerts.append(Alert(
                     "critical" if sev != "warning" else "warning",
                     f"event_{data.get('category', 'unknown')}", f"tick {pkt.get('tick')}", message,
