@@ -98,9 +98,11 @@ async def test_full_ground_segment_e2e_launch_orbit_credit_antipodal(tmp_path: P
 
         # 5. Verify Hard DSN Snapshot Guard blocks excess /v1/company/state polling (1 per 32 ticks)!
         cur_tick = int(db.latest_telemetry()["tick"])
-        # Initial epoch-reset bootstrap at tick 1 already consumed the 32-tick full-snapshot slot:
+        # First boot adopts the server epoch WITHOUT a paid cold snapshot, so the ledger is empty:
+        assert db.conn.execute("SELECT COUNT(*) FROM dsn_poll_ledger WHERE is_full = 1").fetchone()[0] == 0
+        await client.cold_state_snapshot(cur_tick, compact=False)
         with pytest.raises(DsnGuardBlockedError):
-            await client.cold_state_snapshot(cur_tick, compact=False)
+            await client.cold_state_snapshot(cur_tick + 1, compact=False)
         # After 32 ticks pass, 1 full pull is allowed, then the immediate next tick is blocked again:
         await client.cold_state_snapshot(cur_tick + 35, compact=False)
         with pytest.raises(DsnGuardBlockedError):

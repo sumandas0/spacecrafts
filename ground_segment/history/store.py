@@ -96,6 +96,29 @@ CREATE TABLE IF NOT EXISTS rules (
     backtest_json  TEXT    NOT NULL DEFAULT '{}',
     status         TEXT    NOT NULL DEFAULT 'proposed'
 );
+CREATE TABLE IF NOT EXISTS spend_checks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    tick           INTEGER NOT NULL,
+    usd            REAL    NOT NULL,
+    destination    TEXT    NOT NULL DEFAULT '',
+    purpose        TEXT    NOT NULL,
+    approved       INTEGER NOT NULL,
+    decision_json  TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS market_feeds (
+    tick       INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    body_json  TEXT    NOT NULL,
+    PRIMARY KEY (tick, kind)
+);
+CREATE TABLE IF NOT EXISTS learned (
+    name         TEXT PRIMARY KEY,
+    value        REAL,
+    n            INTEGER NOT NULL,
+    adopted      INTEGER NOT NULL,
+    made_tick    INTEGER NOT NULL,
+    detail_json  TEXT    NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_forecasts_open ON forecasts (due_tick) WHERE actual IS NULL;
 """
 
@@ -274,3 +297,42 @@ class HistoryStore:
     def latest_postmortem(self) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM postmortems ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row, report=json.loads(row["report_json"])) if row else None
+
+    # ---- pre-spend checks ---------------------------------------------
+    def log_spend_check(self, decision: Dict[str, Any]) -> int:
+        """Keep every answer the treasurer gave, so a purchase made against a refusal can be found later."""
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO spend_checks (tick, usd, destination, purpose, approved, decision_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (int(decision.get("tick", 0)), float(decision.get("usd", 0.0)), decision.get("destination") or "",
+                 decision.get("purpose") or "", int(bool(decision.get("approved"))), json.dumps(decision)))
+        return int(cur.lastrowid)
+
+    def spend_checks(self, limit: int = 20) -> List[Dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM spend_checks ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r, decision=json.loads(r["decision_json"])) for r in rows]
+
+    # ---- market feeds (contracts, order book, offers, listings) -------
+    MARKET_FEEDS = ("rfps", "orderbook", "contracts", "listings")
+
+    def record_market_feed(self, kind: str, tick: int, body: Dict[str, Any]) -> None:
+        if kind not in self.MARKET_FEEDS:
+            raise ValueError(f"kind must be one of {self.MARKET_FEEDS}")
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO market_feeds VALUES (?, ?, ?)", (int(tick), kind, json.dumps(_scrub(body))))
+
+    def latest_market_feed(self, kind: str) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT tick, body_json FROM market_feeds WHERE kind = ? ORDER BY tick DESC LIMIT 1", (kind,)).fetchone()
+        return {"tick": int(row["tick"]), "body": json.loads(row["body_json"])} if row else None
+
+    # ---- learned facts and models -------------------------------------
+    def save_learned(self, name: str, value: Optional[float], n: int, adopted: bool, tick: int, detail: Dict[str, Any]) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO learned VALUES (?, ?, ?, ?, ?, ?)",
+                              (name, value, int(n), int(bool(adopted)), int(tick), json.dumps(detail)))
+
+    def learned(self, name: Optional[str] = None) -> Any:
+        """One learned row by name (or None), or all rows when no name is given."""
+        rows = self.conn.execute("SELECT * FROM learned WHERE (? IS NULL OR name = ?) ORDER BY name", (name, name)).fetchall()
+        out = [dict(r, detail=json.loads(r["detail_json"])) for r in rows]
+        return (out[0] if out else None) if name is not None else out
