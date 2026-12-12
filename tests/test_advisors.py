@@ -68,7 +68,7 @@ def test_scan_returns_tick_aligned_plans_bounded_by_the_floor() -> None:
     assert plans and plans == sorted(plans, key=lambda p: p.dv_total_ms)
     assert len({p.depart_tick for p in plans}) == len(plans)   # one plan per departure tick
     best = plans[0]
-    assert 1500 <= best.depart_tick < 1524 and 0.6 <= best.tof_hours <= 14.0
+    assert 1500 <= best.depart_tick < 1524 and 1.0 <= best.tof_hours <= 14.0
     # Phasing matters: a short scan can only find a much worse window than a full one.
     short = navigator.scan_earth_orbit_transfer(NODES, "leo_freeflyer", "geo_ring", 1500, n_ticks=2)
     assert short[0].dv_total_ms >= best.dv_total_ms
@@ -94,6 +94,15 @@ def test_tug_manifest_respects_capacity_and_favours_high_isp() -> None:
     assert navigator.best_manifest(MODULES, "thruster", 12_000.0, 9.8, 50.0) is None
 
 
+def test_transfer_perigee_rejects_inward_hyperbolic_impact() -> None:
+    # Hyperbolic departure diving sharply inward toward Earth must compute periapsis < departure radius.
+    r = (7_000.0, 0.0, 0.0)
+    v_inward = (-10.0, 6.0, 0.0)
+    v_outward = (10.0, 6.0, 0.0)
+    assert navigator._transfer_perigee_km(r, v_inward, 398_600.4418) < navigator.MIN_TRANSFER_PERIGEE_KM
+    assert navigator._transfer_perigee_km(r, v_outward, 398_600.4418) == pytest.approx(7_000.0)
+
+
 # ---------------------------------------------------------------- Economist
 
 def test_income_wear_repairs_and_launch_cost_from_stream() -> None:
@@ -110,6 +119,31 @@ def test_income_wear_repairs_and_launch_cost_from_stream() -> None:
     assert launch.propellant_usd == pytest.approx(61_908.0 + 27_562.0) and launch.cargo_t == 30.0
     assert launch.usd_per_tonne_delivered == pytest.approx(launch.launch_usd / 30.0)
     assert economist.income_rates([]) is None and economist.last_launch_cost([]) is None
+
+
+def test_last_launch_cost_ignores_kit_builds_and_wear_handles_tick_gaps() -> None:
+    packets = _stream() + [
+        _receipt(48, 1004, "built 'psat_1' (kit-101) at earth_mojave for $109220"),
+        _receipt(49, 1004, "built 'psat_2' (kit-102) at earth_mojave for $109220"),
+    ]
+    launch = economist.last_launch_cost(packets)
+    assert launch is not None
+    assert launch.vehicle_usd == pytest.approx(240_779.0)
+    assert launch.propellant_usd == pytest.approx(61_908.0 + 27_562.0)
+    assert launch.cargo_usd == pytest.approx(106_669.0 + 2 * 109_220.0)
+
+    # Gap of 4 ticks with 0.02 drop -> 0.005/tick, and node transition must not leak into destination wear.
+    gapped = [
+        {"seq": 1, "tick": 10, "kind": "telemetry_pulse", "data": {
+            "tick": 10, "assemblies": [{"assembly_id": "a1", "node_id": "leo_return", "health": 1.00}]}},
+        {"seq": 2, "tick": 14, "kind": "telemetry_pulse", "data": {
+            "tick": 14, "assemblies": [{"assembly_id": "a1", "node_id": "leo_return", "health": 0.98}]}},
+        {"seq": 3, "tick": 15, "kind": "telemetry_pulse", "data": {
+            "tick": 15, "assemblies": [{"assembly_id": "a1", "node_id": "geo_ring", "health": 0.95}]}},
+    ]
+    wear = economist.wear_by_node(gapped)
+    assert wear["leo_return"] == pytest.approx(0.005)
+    assert "geo_ring" not in wear
 
 
 def test_beam_output_and_revenue_gain_include_price_erosion() -> None:
@@ -139,11 +173,14 @@ def test_direct_launch_reach_and_payload_loss() -> None:
 
 
 def test_unknown_orbit_wear_is_never_optimistic() -> None:
-    observed = {"leo_return": 0.0025, "leo_freeflyer": 0.0020}
+    observed = {"earth_mojave": 0.0, "leo_return": 0.0025, "leo_freeflyer": 0.0020}
     risk = {"leo_return": 55.0, "leo_freeflyer": 36.0}
     assert scout.wear_estimate("leo_return", 55.0, observed, risk) == 0.0025
-    assert scout.wear_estimate("geo_ring", 6.7, observed, risk) == 0.0020          # gentlest measured, not zero
+    assert scout.wear_estimate("geo_ring", 6.7, observed, risk) == 0.0020          # gentlest measured orbit, never 0.0
     assert scout.wear_estimate("sso_polar", 100.0, observed, risk) == pytest.approx(0.0025 * 100.0 / 55.0)
+    # Tied at 100% risk must use worst measured wear, not min.
+    assert scout.wear_estimate("sso_polar", 100.0, {"leo_return": 0.008, "leo_freeflyer": 0.016},
+                               {"leo_return": 100.0, "leo_freeflyer": 100.0}) == pytest.approx(0.016)
 
 
 def test_rank_power_sat_options_end_to_end() -> None:

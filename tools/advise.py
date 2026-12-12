@@ -108,22 +108,23 @@ def build_power_sat_report(inputs: Dict[str, Any], args: argparse.Namespace) -> 
     parts_price = float(spot.get("structural_parts", 3_575.0)) * scout.ASK_MULTIPLIER
     delivery = launch_usd / args.lift_capacity_t
 
-    pulses = [p["data"] for p in packets if p.get("kind") == "telemetry_pulse"]
+    pulses = economist._pulses(packets)
     occupied = sorted({str(a.get("node_id")) for p in pulses[-1:] for a in p.get("assemblies") or []})
     departure_nodes = args.from_node or [n for n in occupied if n in scout.DIRECT_LAUNCH_SHELLS] or ["leo_freeflyer"]
     pads = [p for p in (args.pad or [home]) if p]
+    our_mwh = _our_beam_mwh(packets, macro)
 
     options = scout.rank_power_sat_options(
         catalog, macro, tick=tick, match_ticks=match_ticks, home_spaceport_id=home, pads=pads,
         departure_nodes=departure_nodes, launch_usd=launch_usd, lift_capacity_t=args.lift_capacity_t,
-        our_beam_mwh=_our_beam_mwh(packets, macro), observed_wear=wear,
+        our_beam_mwh=our_mwh, observed_wear=wear,
         parts_usd_per_t=parts_price, delivery_usd_per_t=delivery, scan_ticks=args.scan_ticks,
     )
     return {
         "tick": tick, "ticks_remaining": match_ticks - tick, "launch_usd": launch_usd,
         "launch_cost_source": "observed receipts" if (observed_launch and not args.launch_usd) else "default/override",
         "lift_capacity_t": args.lift_capacity_t, "observed_wear_per_tick": wear,
-        "beamed_energy": macro["sectors"]["beamed_energy"], "our_beam_mwh_per_tick": _our_beam_mwh(packets, macro),
+        "beamed_energy": macro["sectors"]["beamed_energy"], "our_beam_mwh_per_tick": our_mwh,
         "options": options,
     }
 

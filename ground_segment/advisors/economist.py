@@ -68,17 +68,22 @@ def wear_by_node(packets: List[Dict[str, Any]]) -> Dict[str, float]:
 
     Pulse health is rounded to 0.01, so most single-tick drops read as zero; the mean recovers the slope.
     """
-    last: Dict[str, float] = {}
+    last: Dict[str, tuple[int, str, float]] = {}
     drops: Dict[str, List[float]] = {}
     for pulse in _pulses(packets):
+        tick = int(pulse.get("tick", 0))
         for asm in pulse.get("assemblies") or []:
             h = asm.get("health")
             if not isinstance(h, (int, float)) or not asm.get("assembly_id"):
                 continue
             aid = str(asm["assembly_id"])
-            if aid in last and h <= last[aid]:
-                drops.setdefault(str(asm.get("node_id", "?")), []).append(last[aid] - float(h))
-            last[aid] = float(h)
+            node = str(asm.get("node_id", "?"))
+            if aid in last:
+                prev_tick, prev_node, prev_h = last[aid]
+                dt = tick - prev_tick
+                if dt > 0 and prev_node == node and h <= prev_h:
+                    drops.setdefault(node, []).append((prev_h - float(h)) / dt)
+            last[aid] = (tick, node, float(h))
     return {node: mean(v) for node, v in drops.items() if v}
 
 
@@ -130,7 +135,13 @@ def last_launch_cost(packets: List[Dict[str, Any]]) -> Optional[LaunchCost]:
     for s in _summaries(packets, "action_receipt"):
         m = _BUILT_RE.search(s)
         if m:
-            vehicle, prop, cargo_usd, seen_build = float(m.group(3)), 0.0, 0.0, True
+            built_id = m.group(1)
+            cost = float(m.group(3))
+            if built_id.startswith("kit-"):
+                if seen_build:
+                    cargo_usd += cost
+            else:
+                vehicle, prop, cargo_usd, seen_build = cost, 0.0, 0.0, True
             continue
         m = _BOUGHT_RE.search(s)
         if m and seen_build:
