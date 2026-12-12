@@ -170,18 +170,36 @@ def solve_kepler_e(mean_anom_rad: float, ecc: float, iters: int = 16) -> float:
     return e_anom
 
 
+def _extract_a_km(elem: Dict[str, Any]) -> float:
+    if "semi_major_axis_km" in elem:
+        return float(elem["semi_major_axis_km"])
+    a_raw = float(elem["a"])
+    parent = str(elem.get("parent", "")).lower()
+    # Live v18.4 catalog stores heliocentric `a` in AU and planetocentric `a` in km
+    if parent == "sun" and a_raw < 1_000.0:
+        return a_raw * AU_KM
+    return a_raw
+
+
+def ecliptic_to_yup(vec: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    """Convert standard J2000 ecliptic (x, y, z) to server Y-up display frame (x, z, -y)."""
+    return (vec[0], vec[2], -vec[1])
+
+
 def kepler_state_km_kms(
     elem: Dict[str, Any],
     tick: float,
     mu_km3_s2: Optional[float] = None,
 ) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """Return 3D J2000 (r_km, v_kms) in parent body frame at t_hours = tick * 8.64."""
+    """Return 3D J2000 (r_km, v_kms) in parent body frame at t_hours = tick * 8.64.
+    Supports both live v18.4 /v1/catalog orbital_elements keys (a, e, period_hours,
+    mean_anomaly_0_deg, inc_deg, parent) and verbose legacy keys."""
     t_hours = tick * SIM_HOURS_PER_TICK
-    a = float(elem["semi_major_axis_km"])
-    ecc = float(elem["eccentricity"])
-    period_h = float(elem["orbital_period_hours"])
-    m0 = math.radians(float(elem["mean_anomaly_epoch_deg"]))
-    m = m0 + math.tau * (t_hours / period_h)
+    a = _extract_a_km(elem)
+    ecc = float(elem.get("eccentricity", elem.get("e", 0.0)))
+    period_h = float(elem.get("orbital_period_hours", elem.get("period_hours", 0.0)))
+    m0 = math.radians(float(elem.get("mean_anomaly_epoch_deg", elem.get("mean_anomaly_0_deg", 0.0))))
+    m = m0 + (math.tau * (t_hours / period_h) if period_h > 0.0 else 0.0)
     e_anom = solve_kepler_e(m, ecc)
 
     cos_e = math.cos(e_anom)
@@ -191,18 +209,21 @@ def kepler_state_km_kms(
     y_p = a * sqrt_1me2 * sin_e
 
     if mu_km3_s2 is None:
-        # Derive effective mu from Kepler's 3rd law: T = 2*pi*sqrt(a^3 / mu)
-        period_s = period_h * 3_600.0
-        mu_km3_s2 = (math.tau / period_s) ** 2 * (a ** 3)
+        if period_h > 0.0:
+            # Derive effective mu from Kepler's 3rd law: T = 2*pi*sqrt(a^3 / mu)
+            period_s = period_h * 3_600.0
+            mu_km3_s2 = (math.tau / period_s) ** 2 * (a ** 3)
+        else:
+            mu_km3_s2 = 0.0
 
     r_mag = max(1e-6, a * (1.0 - ecc * cos_e))
-    v_factor = math.sqrt(mu_km3_s2 * a) / r_mag
+    v_factor = math.sqrt(mu_km3_s2 * a) / r_mag if mu_km3_s2 > 0.0 else 0.0
     vx_p = -v_factor * sin_e
     vy_p = v_factor * sqrt_1me2 * cos_e
 
-    inc = math.radians(float(elem["inclination_deg"]))
-    raan = math.radians(float(elem["lon_asc_node_deg"]))
-    argp = math.radians(float(elem["arg_periapsis_deg"]))
+    inc = math.radians(float(elem.get("inclination_deg", elem.get("inc_deg", 0.0))))
+    raan = math.radians(float(elem.get("lon_asc_node_deg", 0.0)))
+    argp = math.radians(float(elem.get("arg_periapsis_deg", 0.0)))
 
     cO, sO = math.cos(raan), math.sin(raan)
     cw, sw = math.cos(argp), math.sin(argp)
@@ -218,6 +239,24 @@ def kepler_state_km_kms(
     r_vec = (px * x_p + qx * y_p, py * x_p + qy * y_p, pz * x_p + qz * y_p)
     v_vec = (px * vx_p + qx * vy_p, py * vx_p + qy * vy_p, pz * vx_p + qz * vy_p)
     return r_vec, v_vec
+
+
+def propagate_catalog_node_km_kms(
+    nodes_by_id: Dict[str, Dict[str, Any]],
+    node_id: str,
+    tick: float,
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Propagate any live /v1/catalog node into heliocentric J2000 ecliptic (r_km, v_kms)."""
+    node = nodes_by_id[node_id]
+    oe = node.get("orbital_elements")
+    if not oe:
+        return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    r_local, v_local = kepler_state_km_kms(oe, tick)
+    parent = str(oe.get("parent", "sun")).lower()
+    if parent == "sun" or parent == node_id or parent not in nodes_by_id:
+        return r_local, v_local
+    r_par, v_par = propagate_catalog_node_km_kms(nodes_by_id, parent, tick)
+    return _v_add(r_par, r_local), _v_add(v_par, v_local)
 
 
 # ---------------------------------------------------------------------------

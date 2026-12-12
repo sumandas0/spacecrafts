@@ -4,7 +4,7 @@ You are assisting a **solo founder** with **4 hours of build time (10:30 AM – 
 
 **Zero-BS Mandate:** Every minute goes strictly into code that **prints NEV**, **prevents wrecks**, or **proves a judging pillar** (`NEV`, `Scale`, `Swarm Design`, `Azure`, `Claude Fable 5.2`, `Durable Intelligence`). Do NOT waste time building Jupiter, Phobos, Ceres, 40 K PSRs, 5-seat LLM voting debates, OPEC `/v1/comms` jawboning, orderbook market-making, Cosmos DB, Postgres, or `sandboxes.azure.com`.
 
-Read `SWARM_ARCHITECTURE.md`, `PREFLIGHT_RUNBOOK.md`, `EVOLVING_SWARM_BLUEPRINT.md`, and `TICK_BY_TICK_PLAYBOOK.md` (1 Hz per-tick heartbeat + Tick 0 to Tick 21,600 start-to-finish execution sequence).
+Read `SWARM_ARCHITECTURE.md`, `PREFLIGHT_RUNBOOK.md`, `EVOLVING_SWARM_BLUEPRINT.md`, `TICK_BY_TICK_PLAYBOOK.md`, and `SOLAR_SYSTEM_MAP.md` (exact live `v18.4` 96-node IDs, Earth shells, and 4-stage conquest path).
 
 ---
 
