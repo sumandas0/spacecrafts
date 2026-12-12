@@ -406,16 +406,17 @@ class ExploratorGuild:
         if station_count >= 64:
             return
 
-        # BIOPHARMA_ONLY mode: reserve 100% of cash, boosters, and pad leases exclusively for Lunar Zero-G Biopharma!
+        # 3. Priority #1.5: Sustainable geo_ring 2.4x Beamed Power Compounder (0t debris, 1.00 coupling x 0.98 sun!)
+        #    In BIOPHARMA_ONLY mode, skip saturated LEO expansion below, but allow clean geo_ring once Lunar Biopharma has surplus cash!
+        if beam_price >= GEO_BEAMER_MIN_PRICE_USD_PER_MWH and not active_geo:
+            if (os.environ.get("BIOPHARMA_ONLY", "").strip().lower() not in ("1", "true", "yes")) or float(telem.get("cash_usd", 0.0) or 0.0) >= 2_200_000.0:
+                spawned_geo = await self._maybe_spawn_geo_beamer(telem, tick, home_pad, beam_price)
+                if spawned_geo:
+                    return
+
+        # BIOPHARMA_ONLY mode: skip saturated Kessler LEO stations so 100% of capital compounds Lunar Biopharma & clean GEO!
         if os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes"):
             return
-
-        # 3. Priority #1.5: Sustainable geo_ring 2.4x Beamed Power Compounder (1.00 coupling x 0.98 sun!)
-        #    Pre-timed to launch 6..14 ticks before an exact 3D Lambert transfer window (minimal LH2 boiloff).
-        if beam_price >= GEO_BEAMER_MIN_PRICE_USD_PER_MWH and not active_geo:
-            spawned_geo = await self._maybe_spawn_geo_beamer(telem, tick, home_pad, beam_price)
-            if spawned_geo:
-                return
 
         # 4. Priority #2: Clean LEO Expansion (gate 1 already holds back the lunar reserve)
         if len(active_expansion) >= MAX_CONCURRENT_LEO_EXPANSIONS:

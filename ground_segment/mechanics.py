@@ -323,8 +323,10 @@ class EngineeringRepairSwarm:
             node_risk = assess_node_debris_risk(debris_states.get(node_id), current_tick=tick)
             repair_thresh = float(node_risk["recommended_repair_threshold"])
 
-            if h <= 0.05:
-                # Tier 0: Immediately scrap wreck before Kessler collision scatters +10t orbital debris!
+            no_rob_known = (not node_id.startswith("earth")) and ((tick - self.nodes_without_robotic_repair.get(node_id, -999)) < 40)
+            zombie_transit_tug = no_rob_known and h <= 0.15 and ("tug" in str(asm.get("label", "")).lower())
+            if h <= 0.05 or zombie_transit_tug:
+                # Tier 0: Immediately scrap wreck (or unrepairable dying transit tug) before it holds guardrails hostage!
                 if tick - self._last_scrap_tick.get(aid, -999) >= 5:
                     scrap_actions.append({"kind": "scrap_assembly", "assembly_id": aid})
                 continue

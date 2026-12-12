@@ -411,7 +411,7 @@ class LunarBiopharmaGuild:
         tick = int(telem["tick"])
         home_pad = str(telem.get("home_spaceport_id", "earth_mojave") or "earth_mojave")
         last_try = int(self.db.kv_get("lunar_llo_yard_last_spawn_tick", -999) or -999)
-        if tick - last_try < 60:
+        if tick - last_try < 25:
             return
         if not self._staging_orbit_ok():
             return
@@ -459,10 +459,10 @@ class LunarBiopharmaGuild:
                     {"kind": "build_assembly", "blueprint_id": MK2_BLUEPRINT, "node_id": home_pad, "label": mk2_lbl, "packed": False, "insured": False},
                     {"kind": "build_assembly", "blueprint_id": TUG_36T_BLUEPRINT, "node_id": home_pad, "label": tug_lbl, "packed": True, "insured": True},
                     {"kind": "build_assembly", "blueprint_id": SHIPYARD_BLUEPRINT, "node_id": home_pad, "label": yard_lbl, "packed": True, "insured": True},
-                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 405.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 410.0},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
-                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 49.0},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 50.5},
                 ]
                 res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
                 if not res.get("ok"):
@@ -496,7 +496,7 @@ class LunarBiopharmaGuild:
                             "destination_node": STAGING_HUB,
                             "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
                             "kits": [ctx["tug_kit_id"], ctx["yard_kit_id"]],
-                            "cargo": {"lox": 17.14, "lh2": 2.86},
+                            "cargo": {"lox": 21.43, "lh2": 3.57},
                             "weather_override": False,
                         },
                     ]
@@ -542,8 +542,8 @@ class LunarBiopharmaGuild:
                 return
             key = f"lunar:{wf_id}:scavenge"
             if not self.db.has_dispatched(key):
-                lox_add = self._clamped_qty("lox", 16.0, tick, min_t=4.0)
-                lh2_add = self._clamped_qty("lh2", 2.65, tick, min_t=0.5)
+                lox_add = self._clamped_qty("lox", 20.5, tick, min_t=4.0)
+                lh2_add = self._clamped_qty("lh2", 3.4, tick, min_t=0.5)
                 actions = [
                     {"kind": "bind_site_autonomy", "assembly_id": ctx["tug_asm_id"], "program_id": SITE_FDIR_PROGRAM},
                     {"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "from_assembly_id": ctx["mk2_id"], "lox_tonnes": STAGE2_SCAVENGE_LOX_T, "lh2_tonnes": STAGE2_SCAVENGE_LH2_T},
