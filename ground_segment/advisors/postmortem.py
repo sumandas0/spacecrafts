@@ -462,7 +462,9 @@ def evaluate_live_rules(
             "tick": tick,
         }
         firing.append(entry)
-        if entry["node_id"] and (quarantine or severity == "critical"):
+        # `block_node` lets a rule close one node to expansion without being critical (which convenes
+        # the board) and without the fleet-wide quarantine.
+        if entry["node_id"] and (quarantine or severity == "critical" or r.get("block_node")):
             blocked_nodes.add(entry["node_id"])
 
     # Also detect specific off-Earth nodes implicated in structural_parts failures or critical thermal/health

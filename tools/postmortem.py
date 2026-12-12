@@ -170,6 +170,18 @@ def cmd_auto(args: argparse.Namespace, store: HistoryStore, client: Any = None) 
     return 0
 
 
+def cmd_export(args: argparse.Namespace, store: HistoryStore) -> int:
+    """Write the adopted rules in the supervisor's guardrail format, so the next image carries them."""
+    rules = [{"id": f"learned-{r['id']}", "kind": r["kind"], "threshold": r["threshold"], "node_id": r["node_id"] or "",
+              "pattern": r["pattern"] or "", "title": r["title"], "why": r["why"], "action": r["action"],
+              "severity": "warning", "block_node": bool(r["node_id"]), "quarantine_expansion": False,
+              "throttle_duty": False, "lead_ticks": r["backtest"].get("lead_ticks")}
+             for r in store.rules("adopted") if r["backtest"].get("passes_gate")]
+    Path(args.out).write_text(json.dumps(rules, indent=2) + "\n")
+    print(f"wrote {len(rules)} adopted, replay-passing rule(s) to {args.out}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Learn rules from a recorded loss (advisory; history database only)")
     p.add_argument("--db", default=str(ROOT / "history.db"))
@@ -193,6 +205,9 @@ def build_parser() -> argparse.ArgumentParser:
     ru.set_defaults(fn=cmd_rules)
     ch = sub.add_parser("check", help="Evaluate adopted rules against the latest recorded state")
     ch.set_defaults(fn=cmd_check)
+    ex = sub.add_parser("export", help="Write adopted rules for the supervisor image (ground_segment/learned_rules.json)")
+    ex.add_argument("--out", default=str(ROOT / "ground_segment" / "learned_rules.json"))
+    ex.set_defaults(fn=cmd_export)
     au = sub.add_parser("auto", help="If a new loss was recorded, investigate it without a person")
     au.add_argument("--adopt-passing", action="store_true", help="Adopt rules that pass the replay (advisory database only)")
     au.add_argument("--max-model-calls", type=int, default=4, help="Automatic Claude calls allowed in total; after that, recording-only")

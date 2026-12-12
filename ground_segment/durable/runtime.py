@@ -21,9 +21,16 @@ Self-improvement (ENABLE_SELF_IMPROVE): every DURABLE_IMPROVE_EVERY ticks the ru
 supervisor's own database for a loss no post-mortem has covered. If there is one, it learns warning
 thresholds from the calm period before it, replays each against the recording, scopes those that
 pass to the node where the loss happened, replays them again, and appends the survivors to the
-`adopted_postmortem_rules` key that the guardrail check already reads. A published rule is marked
-critical without quarantine: while it fires, that one node is blocked for new expansion and nothing
-else is frozen. At most MAX_AUTO_RULES are kept and each expires after AUTO_RULE_TTL_TICKS. No model
+`adopted_postmortem_rules` key that the guardrail check already reads. A published rule is a
+warning with `block_node`: while it fires, that one node is blocked for new expansion; nothing else
+is frozen and the board is not convened.
+
+Two more things happen when the flag is on:
+  * a standing rule pauses expansion for 16 ticks after any launch or landing is lost (a failed
+    receipt containing "RUD"), so the supervisor does not buy the next vehicle straight after one blew up;
+  * rules learned earlier are loaded from `ground_segment/learned_rules.json` at boot. The container's
+    database is empty after every deploy, so without this file everything learned would be forgotten.
+    `tools/postmortem.py export` writes the file from the advisory database; commit it to carry it forward. At most MAX_AUTO_RULES are kept and each expires after AUTO_RULE_TTL_TICKS. No model
 call is made on this path; it is deterministic and costs nothing.
 
 Spending stays off until a guild posts bids instead of dispatching by itself; see docs/DURABLE_SWARM.md.
@@ -31,8 +38,10 @@ Spending stays off until a guild posts bids instead of dispatching by itself; se
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .allocator import CapitalAllocator, Treasury, summarize
@@ -46,6 +55,23 @@ log = logging.getLogger("spacerace.durable")
 RULES_KEY = "adopted_postmortem_rules"      # read by fast_loop._evaluate_postmortem_guardrails
 MAX_AUTO_RULES = 6
 AUTO_RULE_TTL_TICKS = 1500
+SEED_FILE = Path(__file__).resolve().parent.parent / "learned_rules.json"
+LAUNCH_FAILURE_PAUSE = {
+    "id": "auto-launch-failure-pause", "kind": "max_failed_actions_16t", "threshold": 0.0, "node_id": "", "pattern": "RUD",
+    "title": "A launch or landing was lost in the last 16 ticks",
+    "why": "Nothing else checks a flight's outcome before the next vehicle is bought.",
+    "action": "Hold new expansion for 16 ticks and look at the failed flight before flying the same program again.",
+    "severity": "warning", "quarantine_expansion": True, "throttle_duty": False, "standing": True,
+}
+
+
+def load_seed_rules(path: Path = SEED_FILE) -> List[Dict[str, Any]]:
+    """Rules learned before this container existed, shipped in the image. Bad or missing file -> none."""
+    try:
+        rules = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    return [r for r in rules if isinstance(r, dict) and r.get("kind") and "threshold" in r] if isinstance(rules, list) else []
 
 
 def learn_from_new_loss(db_path: str) -> List[Dict[str, Any]]:
@@ -69,8 +95,8 @@ def learn_from_new_loss(db_path: str) -> List[Dict[str, Any]]:
                       "title": f"{r['title']} at {node}", "why": r["why"], "action": r["action"]}
             bt = postmortem.backtest_rule(store, scoped, first, last, calm_from_tick=calm)
             if bt["passes_gate"]:
-                published.append(dict(scoped, id=f"auto-{out['postmortem_id']}-{r['id']}", severity="critical",
-                                      quarantine_expansion=False, throttle_duty=False, auto=True,
+                published.append(dict(scoped, id=f"auto-{out['postmortem_id']}-{r['id']}", severity="warning",
+                                      block_node=True, quarantine_expansion=False, throttle_duty=False, auto=True,
                                       learned_tick=int(last), lead_ticks=bt["lead_ticks"]))
         return published
     finally:
@@ -80,15 +106,21 @@ def learn_from_new_loss(db_path: str) -> List[Dict[str, Any]]:
 def merge_auto_rules(existing: Any, new: List[Dict[str, Any]], tick: int) -> List[Dict[str, Any]]:
     """Keep rules a person put there, drop expired automatic ones, add new ones (one per signal), cap the count."""
     rules = [r for r in (existing if isinstance(existing, list) else []) if isinstance(r, dict)]
-    manual = [r for r in rules if not r.get("auto")]
+    manual = [r for r in rules if not r.get("auto") and not r.get("standing")]
+    standing = [r for r in rules if r.get("standing")]
     auto = [r for r in rules if r.get("auto") and tick - int(r.get("learned_tick", tick)) < AUTO_RULE_TTL_TICKS]
     signal = lambda r: (r.get("kind"), r.get("node_id") or "", r.get("pattern") or "")  # noqa: E731
-    have = {signal(r) for r in manual + auto}
+    have = {signal(r) for r in manual + auto + standing}
+    for r in new:
+        if r.get("standing") and signal(r) not in have:
+            standing.append(r)
+            have.add(signal(r))
+    new = [r for r in new if not r.get("standing")]
     for r in new:
         if signal(r) not in have:
             auto.append(r)
             have.add(signal(r))
-    return manual + auto[-MAX_AUTO_RULES:]
+    return manual + standing + auto[-MAX_AUTO_RULES:]
 
 
 def _flag(name: str) -> bool:
@@ -105,6 +137,7 @@ class DurableRuntime:
         self.allow_spend = allow_spend
         self.self_improve, self.improve_every, self._last_improve = self_improve, max(1, improve_every), -10**9
         self.rules_learned = 0
+        self._seeded, self.seed_file = False, SEED_FILE
         self.standings_every, self.sweep_every = max(1, standings_every), max(1, sweep_every)
         self.engine = DurableEngine(db, client)
         for registry in (REGISTRY, MCP_REGISTRY, EXPLORER_REGISTRY):
@@ -181,6 +214,10 @@ class DurableRuntime:
         if self.self_improve and tick - self._last_improve >= self.improve_every:
             self._last_improve = tick
             new_rules = await asyncio.to_thread(learn_from_new_loss, str(self.config.db_path))
+            if not self._seeded:     # first pass after boot: the standing rule, then what earlier runs learned
+                self._seeded = True
+                seeds = [dict(r, auto=True, seeded=True, learned_tick=tick) for r in load_seed_rules(self.seed_file)]
+                new_rules = [dict(LAUNCH_FAILURE_PAUSE)] + seeds + new_rules
             merged = merge_auto_rules(self.db.kv_get(RULES_KEY, []), new_rules, tick)
             self.db.kv_set(RULES_KEY, merged)
             self.rules_learned += len(new_rules)

@@ -134,25 +134,36 @@ async def test_a_new_loss_becomes_a_node_scoped_guardrail(tmp_path: Path) -> Non
     await off.step(1070, dict(TELEM, tick=1070))
     assert [r["id"] for r in db.kv_get(RULES_KEY)] == ["by-hand"]          # flag off: nothing is learned
 
+    seed_file = tmp_path / "learned_rules.json"
+    seed_file.write_text(json.dumps([{"id": "from-last-deploy", "kind": "min_health", "threshold": 0.7, "node_id": "geo_ring",
+                                      "pattern": "", "title": "earlier lesson", "severity": "warning", "block_node": True}]))
     rt = DurableRuntime(Cfg(), db, FakeClient(), hosted_mcp=FakeMcp(), self_improve=True)
-    rt.company_id = "co-us"
+    rt.company_id, rt.seed_file = "co-us", seed_file
     summary = await rt.step(1071, dict(TELEM, tick=1071))
     rules = db.kv_get(RULES_KEY)
-    learned = [r for r in rules if r.get("auto")]
-    assert rules[0]["id"] == "by-hand" and learned and summary["new_rules"] == [r["id"] for r in learned]
-    assert all(r["node_id"] == "leo_freeflyer" and r["severity"] == "critical" and r["quarantine_expansion"] is False
-               and r["lead_ticks"] > 0 for r in learned)
+    ids = [r["id"] for r in rules]
+    assert ids[0] == "by-hand" and "auto-launch-failure-pause" in ids and "from-last-deploy" in ids   # seeded at boot
+    learned = [r for r in rules if r.get("auto") and not r.get("seeded")]
+    assert learned and set(summary["new_rules"]) >= {r["id"] for r in learned}
+    assert all(r["node_id"] == "leo_freeflyer" and r["severity"] == "warning" and r["block_node"] is True
+               and r["quarantine_expansion"] is False and r["lead_ticks"] > 0 for r in learned)
 
-    # The supervisor's existing check picks them up: the node is blocked, nothing else is frozen.
+    # The supervisor's existing check picks them up: the node is blocked, nothing else is frozen, no board.
     sick = {"tick": 2000, "cash": 5e6, "assemblies": [
         {"assembly_id": "a", "node_id": "leo_freeflyer", "health": 0.90, "bus_temp_k": 300.0},
         {"assembly_id": "b", "node_id": "geo_ring", "health": 0.99, "bus_temp_k": 280.0}]}
-    report = evaluate_live_rules(sick, [], rules=list(DEFAULT_LIVE_GUARDRAILS) + learned)
+    auto_rules = [r for r in rules if r["id"] != "by-hand"]
+    report = evaluate_live_rules(sick, [], rules=list(DEFAULT_LIVE_GUARDRAILS) + auto_rules)
     assert report["blocked_nodes"] == ["leo_freeflyer"] and report["quarantine_expansion"] is False
+    assert report["critical_count"] == 0
+    # A lost flight pauses expansion while its receipt is inside the 16-tick window.
+    after_rud = evaluate_live_rules(sick, ["RUD (flt-1) · vehicle & cargo lost: hard landing"], rules=auto_rules)
+    assert after_rud["quarantine_expansion"] is True
 
     # The same loss is not learned twice, and automatic rules expire and are capped.
     await rt.step(1071 + rt.improve_every, dict(TELEM, tick=1071 + rt.improve_every))
-    assert len([r for r in db.kv_get(RULES_KEY) if r.get("auto")]) == len(learned)
-    assert merge_auto_rules(rules, [], tick=1069 + 1500 + 5) == [rules[0]]
+    assert len([r for r in db.kv_get(RULES_KEY) if r.get("auto") and not r.get("seeded")]) == len(learned)
+    kept = merge_auto_rules(rules, [], tick=1071 + 1500 + 5)
+    assert [r["id"] for r in kept] == ["by-hand", "auto-launch-failure-pause"]       # learned rules expire; these two stay
     many = [dict(learned[0], id=f"x{i}", pattern=f"p{i}") for i in range(10)]
     assert len(merge_auto_rules([], many, tick=1071)) == 6

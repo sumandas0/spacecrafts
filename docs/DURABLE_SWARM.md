@@ -125,6 +125,11 @@ Still to do before `DURABLE_ALLOW_SPEND=true` means anything: step 4 above (a gu
 
 ### What a learned rule does in the supervisor
 
-A published rule is `severity: critical`, `quarantine_expansion: false`, scoped to one node. While it fires, `evaluate_live_rules` puts that node in `blocked_nodes`, so the explorator does not expand into it and the spares guard sheds load there earlier. It does not set the fleet-wide quarantine. One side effect to know: a firing critical rule also makes the board convene (`board.py:43`), which is the existing behaviour for every critical rule.
+A published rule is `severity: warning` with `block_node: true`, scoped to one node. While it fires, `evaluate_live_rules` puts that node in `blocked_nodes`, so the explorator does not expand into it. It does not set the fleet-wide quarantine and, not being critical, it does not convene the board. (`block_node` is a new optional rule field; rules without it behave as before.)
 
-At most 6 automatic rules are kept, one per signal, and each expires 1,500 ticks after the loss it was learned from. Rules a person put in `adopted_postmortem_rules` are never removed.
+With `ENABLE_SELF_IMPROVE` on, two more things happen at the first pass after boot:
+
+- **A standing rule pauses expansion for 16 ticks after a lost flight** (any failed receipt containing `RUD`). Nothing else in the supervisor looks at a flight's outcome before buying the next vehicle. This uses the existing quarantine, so it has the known side effect of also pausing in-flight explorator workflows for those ticks, and it does not stop the spares shuttle, which runs outside the quarantine check.
+- **Rules learned earlier are loaded from `ground_segment/learned_rules.json`.** The container's database lives on the container's own disk (`/data`, no storage mounted), so every new revision starts empty and would otherwise forget everything learned. `tools/postmortem.py export` writes that file from the advisory database; committing it carries the lessons into the next image. The durable fix is still the Azure Files mount in step 1 above.
+
+At most 6 automatic rules are kept, one per signal, and each expires 1,500 ticks after it was learned or loaded. Rules a person put in `adopted_postmortem_rules`, and the standing rule, are never removed.

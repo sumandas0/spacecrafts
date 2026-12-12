@@ -521,3 +521,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Full suite 149 passed offline.
 - **Status:** `RELEASED`
+
+### [2026-12-12 14:14] `claude-advisory` — `DONE`
+- **Task:** Three fixes to the opt-in self-improvement path, on the PR #14 branch. (1) New optional rule field `block_node` in `evaluate_live_rules`, so a learned rule closes one node without being critical (no board) and without quarantine. (2) Standing rule: pause expansion 16 ticks after a failed receipt containing `RUD`. (3) Learned rules are exported to `ground_segment/learned_rules.json` and loaded at boot, because the container database is empty after every deploy. All behind `ENABLE_SELF_IMPROVE` (default off) except `block_node`, which is inert unless a rule sets it.
+- **Files:** `ground_segment/advisors/postmortem.py` (3 lines in `evaluate_live_rules`), `ground_segment/durable/runtime.py`, `ground_segment/learned_rules.json` (new), `tools/postmortem.py` (`export`), `tests/test_durable_runtime.py`, `docs/DURABLE_SWARM.md`; released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 149 passed offline. Not deployed.
+- **Status:** `RELEASED`
