@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -252,6 +253,13 @@ class SpaceRaceClient:
                 debt = float(telem.get("credit_debt", 0.0) or 0.0)
                 inflight = sum(amt for _, amt in self._inflight_spends)
                 fortress = max(self.config.fortress_reserve_usd, 0.20 * cash)
+                if os.environ.get("FLEXIBLE_GOVERNANCE", "").strip().lower() in ("1", "true", "yes"):
+                    off_earth_n = sum(
+                        1 for a in (telem.get("assemblies") or [])
+                        if not str(a.get("node_id", "")).startswith("earth") and not a.get("in_transit")
+                    )
+                    if off_earth_n < 2 and cash < 2_500_000.0:
+                        fortress = max(350_000.0, 0.20 * cash)
                 if debt > self.config.growth_debt_cap_usd + 1.0:
                     msg = f"TreasuryGuard blocked ${est_spend:,.0f} spend ({idempotency_key}): carrying ${debt:,.0f} debt"
                     log.warning(msg)

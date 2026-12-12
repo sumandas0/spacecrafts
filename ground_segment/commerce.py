@@ -122,7 +122,8 @@ class CommerceDesk:
         carry_target = min(2_400_000.0, max(0.0, growth_cap - GROWTH_DEBT_MARGIN_USD))
         if growth_mode:
             draw_amt = round(carry_target - debt, 2)
-            if draw_amt >= MIN_GROWTH_DRAW_USD and tick < MATCH_END_TICK - GROWTH_DRAW_STOP_TICKS:
+            min_draw = 150_000.0 if os.environ.get("FLEXIBLE_GOVERNANCE", "").strip().lower() in ("1", "true", "yes") else MIN_GROWTH_DRAW_USD
+            if draw_amt >= min_draw and tick < MATCH_END_TICK - GROWTH_DRAW_STOP_TICKS:
                 key = f"dealer:growth-draw:{tick // 20}"
                 if tick - self._last_credit_draw_tick >= CREDIT_MOVE_COOLDOWN_TICKS and not self.db.has_dispatched(key):
                     self._last_credit_draw_tick = tick
