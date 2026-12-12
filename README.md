@@ -23,6 +23,9 @@ uv run python tools/mock_server.py
 SPACERACE_API_URL=http://127.0.0.1:8787 SPACERACE_API_TOKEN=sr-local uv run python -m ground_segment.supervisor
 # Open http://127.0.0.1:8080/
 
+# 5b. Read-only fleet watchdog ($0 endpoints only; safe next to the live supervisor)
+uv run --no-sync python tools/watchdog.py --interval 30
+
 # 5c. Advisory planner: proposals only, $0 read-only inputs (never submits actions)
 uv run --no-sync python tools/advise.py economy
 uv run --no-sync python tools/advise.py power-sats --pad earth_mojave --pad earth_plesetsk
