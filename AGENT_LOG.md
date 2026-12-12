@@ -422,3 +422,10 @@
 - **Locks:** `GIT_OPS` (held for one push; released)
 - **Details:** 82 tests pass offline on that branch. One live run used two free hosted-MCP reads (`get_leaderboard`, `get_rfps`); no actions, no metered calls.
 - **Status:** `RELEASED`
+
+### [2026-12-12 13:24] `claude-advisory` — `DONE`
+- **Task:** Combined the remaining open PRs into PR #14 (`combined/watchdog-notes-mcp-hotfix` → `main`): watchdog (#1), submission notes (#11), hosted-MCP reads for the durable layer (#13) and the ascent hotfix commit from #12. Closed #1, #11, #13 as folded in. #12 left open for its author, with a comment. Nothing merged, nothing pushed to `main`.
+- **Files:** none edited beyond `SUBMISSION_NOTES.md` (checklist) on the combined branch; all released.
+- **Locks:** `GIT_OPS` (held for one push; released)
+- **Details:** 121 tests pass offline on the combined branch with the locked dependencies. The hotfix's gate 3 (paid live test stand) and the upload and rebind are NOT done; those need `LIVE_API_ACTIONS`.
+- **Status:** `RELEASED`
