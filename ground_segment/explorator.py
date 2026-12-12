@@ -4,14 +4,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from sim_twin.astrodynamics import kepler_state_km_kms, solve_lambert_3d, tsiolkovsky_propellant_t
 
+from .advisors.postmortem import MAX_DEPLOY_COLLISION_RISK_PCT
 from .client import SpaceRaceClient
 from .config import GroundConfig
 from .db import GroundDB, parse_assembly_comms_health
 from .lunar_biopharma import LunarBiopharmaGuild
+from .safety_net import advance_unless_held
 
 log = logging.getLogger("spacerace.explorator")
 
@@ -24,6 +27,10 @@ MU_EARTH_KM3_S2 = 398600.4418
 GEO_TUG_DRY_PLUS_SAT_T = 5.5213 + 7.80  # bp_geo_lunar_tug_mk1 (5.52t) + bp_geo_power_sat_v1 (7.80t)
 GEO_TUG_ISP_S = 469.22
 GEO_TUG_MAX_PROP_T = 23.6  # Safe margin inside 24.0t hydrolox tank
+# Capital held back for the lunar ISRU bootstrap's next step (L1/L2/capsule all cost <= $900k)
+LUNAR_CAPITAL_RESERVE_USD = float(os.environ.get("LUNAR_CAPITAL_RESERVE_USD", "900000"))
+LEO_EXPANSION_BUFFER_USD = 150_000.0
+MAX_CONCURRENT_LEO_EXPANSIONS = 2
 
 # Fallback J2000 elements from live v18.4 catalog (refreshed live from /v1/catalog)
 DEFAULT_EARTH_ORBITAL_ELEMENTS: Dict[str, Dict[str, Any]] = {
@@ -80,10 +87,12 @@ class ExploratorGuild:
             "meo_ring": 1.53,
             "geo_ring": 5.08,
         }
+        self._orbit_risk_pct: Dict[str, float] = {}  # live /v1/catalog collision_risk_pct, same refresh as debris
         self._orbital_elements: Dict[str, Dict[str, Any]] = {
             k: dict(v) for k, v in DEFAULT_EARTH_ORBITAL_ELEMENTS.items()
         }
         self.lunar_biopharma = LunarBiopharmaGuild(config, db, client)
+        self._capital_reserve_usd: float = 0.0  # added to every gate-1 buffer while the lunar bootstrap needs cash
 
     # ------------------------------------------------------------------
     # Quartermaster Exclusive Asset Leases (Zero Double-Booking)
@@ -124,8 +133,11 @@ class ExploratorGuild:
         debt = float(telem.get("credit_debt", 0.0))
         fortress = max(self.config.fortress_reserve_usd, 0.20 * cash)
 
-        # Gate 1: Treasury ($0 debt, post-spend above fortress + buffer)
-        g1 = (debt <= 1.0) and ((cash - est_cost_usd) >= fortress + extra_buffer_usd)
+        # Gate 1: Treasury (debt within the growth cap, post-spend above fortress + buffer + lunar reserve)
+        reserve = self._capital_reserve_usd
+        g1 = (debt <= self.config.growth_debt_cap_usd + 1.0) and (
+            (cash - est_cost_usd) >= fortress + extra_buffer_usd + reserve
+        )
 
         # Gate 2: Fleet Health (0 quarantined regions, all non-blackout assets >= 0.85 health)
         min_h = 1.0
@@ -140,9 +152,11 @@ class ExploratorGuild:
         quarantined = int(q_row["c"]) if q_row else 0
         g2 = (quarantined == 0) and (min_h >= 0.85)
 
-        # Gate 3: Clean Orbit Debris Check (< 15t debris — never deploy into Kessler graveyards!)
+        # Gate 3: Clean Orbit Check (< 15t debris AND live collision risk under the deploy cap —
+        # congestion can push risk to 36% at 0 t debris, so tonnes alone miss it)
         debris_t = float(self._clean_orbit_debris.get(target_hub, 0.0))
-        g3 = debris_t < 15.0
+        risk_pct = float(self._orbit_risk_pct.get(target_hub, 0.0))
+        g3 = debris_t < 15.0 and risk_pct < MAX_DEPLOY_COLLISION_RISK_PCT
 
         # Gate 4: Single Active Launch Pad Cap (Quartermaster lease free on home pad)
         home_pad = str(telem.get("home_spaceport_id", "earth_mojave"))
@@ -172,9 +186,11 @@ class ExploratorGuild:
             "gate3_clean_orbit": g3,
             "gate4_pad_free": g4,
             "gate5_diversified": g5,
+            "capital_reserve_usd": round(reserve, 0),
             "hub_fleet_share": round(hub_share, 3),
             "min_health": round(min_h, 3),
             "debris_t": round(debris_t, 2),
+            "collision_risk_pct": round(risk_pct, 2),
             "all_green": bool(g1 and g2 and g3 and g4 and g5),
         }
         self.db.kv_set("frontier_gates", report)
@@ -217,14 +233,13 @@ class ExploratorGuild:
         )
 
     def _pick_clean_leo_hub(self) -> Tuple[str, float]:
-        """Prefer leo_freeflyer (proven 90 deg Mojave azimuth + shipyards); fallback to leo_return (49.3 deg) if dirty."""
-        ff_debris = float(self._clean_orbit_debris.get("leo_freeflyer", 0.0))
-        ret_debris = float(self._clean_orbit_debris.get("leo_return", 0.0))
-        if ff_debris < 15.0:
-            return "leo_freeflyer", 90.0
-        if ret_debris < 15.0:
-            return "leo_return", 49.3
-        return "leo_freeflyer", 90.0
+        """Lowest live collision risk of the two flight-proven Mojave LEO hubs under 15t debris (Gate 3 has the final say).
+
+        With no risk data yet this is the old order: leo_freeflyer (90 deg), then leo_return (49.3 deg).
+        """
+        hubs = [("leo_freeflyer", 90.0), ("leo_return", 49.3)]
+        clean = [h for h in hubs if float(self._clean_orbit_debris.get(h[0], 0.0)) < 15.0]
+        return min(clean or hubs[:1], key=lambda h: self._orbit_risk_pct.get(h[0], 0.0))
 
     def find_next_geo_transfer_window(
         self,
@@ -271,13 +286,23 @@ class ExploratorGuild:
     # Main Tick Entrypoint
     # ------------------------------------------------------------------
 
-    async def step(self, telem: Dict[str, Any], new_receipts: List[Dict[str, Any]], macro_rankings: List[Dict[str, Any]]) -> None:
-        """Advance active biopharma, geo_ring 2.4x beamer & clean-orbit workflows, then spawn highest-ROI launch."""
+    async def step(
+        self,
+        telem: Dict[str, Any],
+        new_receipts: List[Dict[str, Any]],
+        macro_rankings: List[Dict[str, Any]],
+        spawn_hold: bool = False,
+    ) -> None:
+        """Advance active biopharma, geo_ring 2.4x beamer & clean-orbit workflows, then spawn highest-ROI launch.
+
+        spawn_hold (operator halt, launch breaker, boot quiet) skips every spawn but still advances
+        workflows already in flight.
+        """
         tick = int(telem["tick"])
         home_pad = str(telem.get("home_spaceport_id", "earth_mojave"))
 
-        # Periodically refresh live orbital debris map & J2000 orbital elements from free /v1/catalog (every 120 ticks)
-        if tick - self._last_debris_check_tick >= 120:
+        # Periodically refresh live orbital debris map & J2000 orbital elements from free /v1/catalog (every 20 ticks)
+        if tick - self._last_debris_check_tick >= 20:
             self._last_debris_check_tick = tick
             try:
                 cat = await self.client.catalog()
@@ -285,8 +310,14 @@ class ExploratorGuild:
                     if n.get("kind") == "orbital":
                         nid = str(n["id"])
                         self._clean_orbit_debris[nid] = float(n.get("orbital_debris_t", 0.0))
+                        self._orbit_risk_pct[nid] = float(n.get("collision_risk_pct", 0.0) or 0.0)
                         if isinstance(n.get("orbital_elements"), dict):
                             self._orbital_elements[nid] = dict(n["orbital_elements"])
+                # Shared with the live guardrails (fast_loop) and the lunar staging check
+                self.db.kv_set("orbit_risk", {
+                    nid: {"risk_pct": round(r, 2), "debris_t": round(self._clean_orbit_debris.get(nid, 0.0), 2)}
+                    for nid, r in self._orbit_risk_pct.items()
+                })
             except Exception as exc:
                 log.debug("Debris/ephemeris refresh skipped: %s", exc)
 
@@ -298,14 +329,16 @@ class ExploratorGuild:
         # 0. Priority #0: Lunar Zero-G Biopharma Monopoly Engine (0%-saturated $241.8k/t!)
         #    When llo_shipyard_1 is live and shackleton_rim ISRU is not yet deployed, reserve capital
         #    for the 2-launch Lunar ISRU bootstrap so lower-ROI expansions don't starve it!
-        lunar_status = await self.lunar_biopharma.step(telem, new_receipts, macro_rankings)
+        lunar_status = await self.lunar_biopharma.step(telem, new_receipts, macro_rankings, spawn_hold=spawn_hold)
         lunar_needs_capital = bool(
             lunar_status.get("llo_shipyard_live")
             and (
-                not lunar_status.get("lunar_isru_live")
+                (not lunar_status.get("lunar_isru_live") and lunar_status.get("staging_orbit_ok", True))
                 or bool(lunar_status.get("active_workflows"))
             )
         )
+        # Lunar outranks everything else: hold its next step's capital back instead of freezing all expansion
+        self._capital_reserve_usd = LUNAR_CAPITAL_RESERVE_USD if lunar_needs_capital else 0.0
 
         # 1. Advance active workflows (biopharma, geo_ring 2.4x beamer, and LEO expansion can overlap once pad is free!)
         active_wfs = self.db.list_workflows(active_only=True)
@@ -314,11 +347,14 @@ class ExploratorGuild:
         active_expansion = [w for w in active_wfs if w["kind"] == "auto_clean_orbit_expansion"]
 
         for wf in active_biopharma:
-            await self._advance_biopharma_loop(wf, telem, new_receipts)
+            await advance_unless_held(self.db, self._advance_biopharma_loop, wf, telem, new_receipts)
         for wf in active_geo:
-            await self._advance_geo_beamer_expansion(wf, telem, new_receipts)
+            await advance_unless_held(self.db, self._advance_geo_beamer_expansion, wf, telem, new_receipts)
         for wf in active_expansion:
-            await self._advance_clean_expansion(wf, telem, new_receipts)
+            await advance_unless_held(self.db, self._advance_clean_expansion, wf, telem, new_receipts)
+
+        if spawn_hold:
+            return
 
         # Re-check active counts after advancing
         active_wfs = self.db.list_workflows(active_only=True)
@@ -340,10 +376,6 @@ class ExploratorGuild:
         )
         biopharma_profitable = biopharma_price >= BIOPHARMA_MIN_PRICE_USD_PER_T
 
-        # If Lunar ISRU bootstrap is actively waiting for capital/pad, do NOT let lower-ROI expansions starve it!
-        if lunar_needs_capital:
-            return
-
         # 2. Priority #1: Zero-G Biopharma Profit Loop ONLY once off-Earth water_ice + refined_rare exist!
         #    LIVE v18.4 RULE (verified t=323): Earth spot_trade DOES NOT SELL water_ice or refined_rare!
         biopharma_feedstock_ready = bool(self.db.kv_get("lunar_biopharma_feedstock_ready", False))
@@ -363,14 +395,13 @@ class ExploratorGuild:
             if spawned_geo:
                 return
 
-        # 4. Priority #2: Clean LEO Expansion (only when surplus cash won't starve upcoming GEO or biopharma)
-        if active_expansion:
+        # 4. Priority #2: Clean LEO Expansion (gate 1 already holds back the lunar reserve)
+        if len(active_expansion) >= MAX_CONCURRENT_LEO_EXPANSIONS:
             return
 
         target_hub, launch_az = self._pick_clean_leo_hub()
         est_cost = 860_000.0
-        extra_buf = 750_000.0 if (biopharma_profitable and biopharma_feedstock_ready) else 560_000.0
-        ok, _ = self.evaluate_frontier_gates(telem, target_hub, est_cost, extra_buffer_usd=extra_buf)
+        ok, _ = self.evaluate_frontier_gates(telem, target_hub, est_cost, extra_buffer_usd=LEO_EXPANSION_BUFFER_USD)
         if not ok:
             return
 
@@ -544,7 +575,7 @@ class ExploratorGuild:
                         "node_id": home_pad,
                         "label": lbl,
                         "packed": True,
-                        "insured": False,
+                        "insured": True,
                     })
                 ctx["kit_labels"] = kit_labels
                 await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
@@ -871,8 +902,8 @@ class ExploratorGuild:
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 402.5},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 49.6},
-                    {"kind": "build_assembly", "blueprint_id": str(spec["tug_bp"]), "node_id": home_pad, "label": tug_kit_lbl, "packed": True, "insured": False},
-                    {"kind": "build_assembly", "blueprint_id": str(spec["sat_bp"]), "node_id": home_pad, "label": sat_kit_lbl, "packed": True, "insured": False},
+                    {"kind": "build_assembly", "blueprint_id": str(spec["tug_bp"]), "node_id": home_pad, "label": tug_kit_lbl, "packed": True, "insured": True},
+                    {"kind": "build_assembly", "blueprint_id": str(spec["sat_bp"]), "node_id": home_pad, "label": sat_kit_lbl, "packed": True, "insured": True},
                 ])
                 await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
                 self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_BUILD", spec, ctx, tick)
@@ -1085,7 +1116,7 @@ class ExploratorGuild:
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 46.0},
                 ]
                 for bp_name, lbl in zip(spec["kits_plan"], kit_labels):
-                    actions.append({"kind": "build_assembly", "blueprint_id": bp_name, "node_id": home_pad, "label": lbl, "packed": True, "insured": False})
+                    actions.append({"kind": "build_assembly", "blueprint_id": bp_name, "node_id": home_pad, "label": lbl, "packed": True, "insured": True})
                 await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
                 self.db.upsert_workflow(wf_id, wf["kind"], "WAIT_BUILD", spec, ctx, tick)
 

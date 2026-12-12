@@ -4,8 +4,9 @@ import math
 def compute_apsides(telem):
     r = telem["r_m"]
     r_body = telem["body_radius_m"]
-    # Live server no longer sends body_mu_m3_s2 (RUD flt-39153 at T2933); mu = g0 * R^2 is exact for its gravity model.
-    mu = telem.get("body_mu_m3_s2", telem["body_g_ms2"] * r_body * r_body)
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu <= 0.0:
+        mu = telem["local_g_ms2"] * r * r
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     energy = 0.5 * (vr * vr + vt * vt) - mu / r

@@ -347,8 +347,34 @@ class GroundDB:
                      context_json = excluded.context_json,
                      last_error = excluded.last_error,
                      updated_tick = excluded.updated_tick,
-                     updated_at = CURRENT_TIMESTAMP""",
+                     updated_at = CURRENT_TIMESTAMP
+                   WHERE workflows.state != 'CANCELLED'""",
                 (workflow_id, kind, state, json.dumps(spec), json.dumps(context or {}), last_error, tick, tick),
+            )
+
+    def cancel_workflow(self, workflow_id: str, reason: str, tick: int) -> bool:
+        """Operator cancel: terminal, sticky against later upserts, and frees the pad leases it held."""
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE workflows SET state = 'CANCELLED', last_error = ?, updated_tick = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE workflow_id = ? AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')""",
+                (reason, tick, workflow_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            # Guild lease helpers store the owning workflow id as mission_id.
+            self.conn.execute("DELETE FROM asset_leases WHERE mission_id = ?", (workflow_id,))
+        return True
+
+    def defer_workflow_deadline(self, workflow_id: str, ticks: int = 1) -> None:
+        """Push started_tick forward so ticks a workflow spent held do not count toward its timeout."""
+        with self.conn:
+            self.conn.execute(
+                """UPDATE workflows
+                   SET context_json = json_set(
+                       context_json, '$.started_tick', json_extract(context_json, '$.started_tick') + ?)
+                   WHERE workflow_id = ? AND json_extract(context_json, '$.started_tick') IS NOT NULL""",
+                (ticks, workflow_id),
             )
 
     def list_workflows(self, active_only: bool = False) -> List[Dict[str, Any]]:

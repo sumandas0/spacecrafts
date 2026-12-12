@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from . import safety_net
 from .advisors.postmortem import DEFAULT_LIVE_GUARDRAILS, evaluate_live_rules
 from .board import TechnocratBoard
 from .catalog_compiler import CatalogCompiler
@@ -16,6 +18,7 @@ from .config import ROOT_DIR, GroundConfig
 from .db import GroundDB, parse_assembly_comms_health
 from .explorator import ExploratorGuild
 from .mechanics import EngineeringRepairSwarm
+from .safety_net import HALT_ALL, MODULE_ERRORS_KEY, DispatchHalted, expansion_blocked, ops_halt_mode
 
 log = logging.getLogger("spacerace.fast_loop")
 
@@ -43,6 +46,11 @@ class DeterministicFastLoop:
         self._compiler: Optional[CatalogCompiler] = None
         self._last_pm_log_tick: int = -100
         self._last_pm_sig: str = ""
+        self._first_tick: Optional[int] = None
+        self._module_errors: Dict[str, Dict[str, Any]] = {}
+        self._published_errors: Optional[Dict[str, Dict[str, Any]]] = None
+        self._tick_errors: set[str] = set()
+        self._hold_reason: Optional[str] = None
         # Opt-in durable layer (journaled workflows over the hosted MCP). None unless ENABLE_DURABLE_SWARM is set.
         from .durable.runtime import DurableRuntime
         self.durable = DurableRuntime.from_env(config, db, client)
@@ -162,6 +170,8 @@ class DeterministicFastLoop:
         if tick <= self._last_processed_tick:
             return
         self._last_processed_tick = tick
+        if self._first_tick is None:
+            self._first_tick = tick
 
         # 1. Process all newly arrived verified receipts (drain fully across restarts)
         new_receipts: List[Dict[str, Any]] = []
@@ -184,6 +194,11 @@ class DeterministicFastLoop:
         # or burning idempotency keys before live HITL verification completes!
         if self.config.dry_run:
             return
+        # Operator e-stop: ingest only, no module runs until the flag is cleared.
+        if ops_halt_mode(self.db) == HALT_ALL:
+            return
+
+        self._tick_errors = set()
 
         # 1.1 Durable layer: started in the background and never awaited, so it cannot delay or break this tick.
         if self.durable is not None:
@@ -192,31 +207,109 @@ class DeterministicFastLoop:
         # 1.25 Evaluate replay-tested Post-Mortem Guardrails ($0, deterministic, <1 ms)
         pm_report: Optional[Dict[str, Any]] = None
         if tick > 25:
-            pm_report = self._evaluate_postmortem_guardrails(telem)
+            # On failure pm_report stays None and the recorded error alone holds expansion this tick.
+            _, pm_report = await self._guarded("postmortem", tick, self._evaluate_postmortem_guardrails, telem)
 
         # 1.5 P0 Engineering & Repair Swarm Reflex (<50 ms, $0 LLM): priority repairs, wreck-scrap & thermal guard
-        await self.mechanics.step_p0_reflex(telem, postmortem_report=pm_report)
+        await self._guarded("mechanics_p0", tick, self.mechanics.step_p0_reflex, telem, postmortem_report=pm_report)
 
         # 2. Advance active Day-0 workflows deterministically
+        await self._guarded("day0_workflows", tick, self._advance_day0_workflows, telem, new_receipts)
+
+        # 3. Layer 4 Engineering Ops, Commerce, Technocrat Board & Guilds (active once past Day-0 bootstrap)
+        if tick > 25:
+            # Always run Engineering Swarm ops (continuous FDIR auto-binding, fabricate_parts & spares shuttles)
+            # even when expansion is quarantined by the Board or Post-Mortem Guardrails!
+            await self._guarded("mechanics_ops", tick, self.mechanics.step_engineering_ops, telem, new_receipts)
+            ok, commerce_summary = await self._guarded("commerce", tick, self.commerce.step, telem)
+            decree: Optional[Dict[str, Any]] = None
+            # The board's decree only gates the explorator, which is skipped anyway when commerce failed.
+            if ok:
+                _, decree = await self._guarded(
+                    "board", tick, self.board.step, telem, commerce_summary, postmortem_report=pm_report
+                )
+            # A hold stops new spawns only. In-flight workflows keep advancing: a frozen one runs into its
+            # timeout, goes FAILED, and the orphan reaper then scraps its launcher.
+            spawn_hold = self._expansion_hold(tick) is not None
+            quarantined = bool(
+                (decree and decree.get("quarantine_expansion"))
+                or (pm_report and pm_report.get("quarantine_expansion"))
+            )
+            # A module that raised this tick may have left state half-updated: no expansion on top of it.
+            if not quarantined and not self._tick_errors:
+                await self._guarded(
+                    "explorator",
+                    tick,
+                    lambda: self.explorator.step(
+                        telem, new_receipts, self.commerce.macro_rankings, spawn_hold=spawn_hold
+                    ),
+                )
+            elif not self._tick_errors:
+                # Even while cash-spend expansion is quarantined, ALWAYS run $0-cash Lunar surface ISRU,
+                # zero-fuel Mass Driver shots, LLO zero_g_biopharma synthesis, and Earth export sells!
+                await self._guarded(
+                    "lunar_biopharma_ops",
+                    tick,
+                    lambda: self.explorator.lunar_biopharma.step(
+                        telem, new_receipts, self.commerce.macro_rankings, spawn_hold=True
+                    ),
+                )
+
+        self._publish_module_errors()
+
+    async def _advance_day0_workflows(self, telem: Dict[str, Any], new_receipts: List[Dict[str, Any]]) -> None:
         for wf in self.db.list_workflows(active_only=True):
             if wf["kind"] == "loaded_first_orbit":
                 await self._advance_first_orbit(wf, telem, new_receipts)
             elif wf["kind"] == "antipodal_pad_and_dish":
                 await self._advance_antipodal_pad(wf, telem, new_receipts)
 
-        # 3. Layer 4 Engineering Ops, Commerce, Technocrat Board & Guilds (active once past Day-0 bootstrap)
-        if tick > 25:
-            # Always run Engineering Swarm ops (continuous FDIR auto-binding, fabricate_parts & spares shuttles)
-            # even when expansion is quarantined by the Board or Post-Mortem Guardrails!
-            await self.mechanics.step_engineering_ops(telem, new_receipts)
-            commerce_summary = await self.commerce.step(telem)
-            decree = await self.board.step(telem, commerce_summary, postmortem_report=pm_report)
-            quarantined = bool(
-                (decree and decree.get("quarantine_expansion"))
-                or (pm_report and pm_report.get("quarantine_expansion"))
-            )
-            if not quarantined:
-                await self.explorator.step(telem, new_receipts, self.commerce.macro_rankings)
+    async def _guarded(
+        self, module: str, tick: int, step: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> tuple[bool, Any]:
+        """Run one module step (sync or async); a failure is logged and recorded instead of aborting the tick."""
+        try:
+            result = step(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+        except DispatchHalted as exc:
+            log.warning("%s held by safety net at tick %d: %s", module, tick, exc.reason)
+            err = f"DispatchHalted({exc.blocked_by}): {exc.reason}"
+        except Exception as exc:
+            log.exception("%s failed at tick %d", module, tick)
+            err = f"{type(exc).__name__}: {exc}"
+            # A held dispatch is expected during a hold; only a real failure stops the explorator this tick.
+            self._tick_errors.add(module)
+        else:
+            self._module_errors.pop(module, None)
+            return True, result
+        err = err[:500]
+        prev = self._module_errors.get(module)
+        if prev is None or prev["error"] != err:
+            self._module_errors[module] = {"tick": tick, "error": err}
+        return False, None
+
+    def _publish_module_errors(self) -> None:
+        # A repeating error keeps its first tick, so the record compares equal and is not rewritten.
+        if self._published_errors is None:  # a restart clears errors the previous process left behind
+            self._published_errors = self.db.kv_get(MODULE_ERRORS_KEY) or {}
+        if self._module_errors != self._published_errors:
+            self._published_errors = {m: dict(e) for m, e in self._module_errors.items()}
+            self.db.kv_set(MODULE_ERRORS_KEY, self._published_errors)
+
+    def _expansion_hold(self, tick: int) -> Optional[str]:
+        """Halt flag, launch breaker or boot quiet window; logs once per change of reason."""
+        reason = expansion_blocked(self.db, tick)
+        first = self._first_tick if self._first_tick is not None else tick
+        if reason is None and first > 25 and tick < first + safety_net.BOOT_QUIET_TICKS:
+            reason = f"boot quiet until tick {first + safety_net.BOOT_QUIET_TICKS} (started mid-match at {first})"
+        if reason != self._hold_reason:
+            if reason:
+                log.warning("Expansion held at tick %d: %s", tick, reason)
+            else:
+                log.info("Expansion hold cleared at tick %d", tick)
+            self._hold_reason = reason
+        return reason
 
     def _evaluate_postmortem_guardrails(self, telem: Dict[str, Any]) -> Dict[str, Any]:
         """Run replay-validated post-mortem rules against live GroundDB telemetry and recent receipts ($0)."""
@@ -240,6 +333,13 @@ class DeterministicFastLoop:
                 risk_map[nid] = max(25.0, min(100.0, deb_t * 2.5))
             else:
                 risk_map[nid] = min(100.0, deb_t * 2.5)
+
+        # Live /v1/catalog collision risk (ExploratorGuild refreshes kv "orbit_risk" every 120 ticks):
+        # congestion can read 36% at 0 t debris, which the event-sourced radar above rates LOW.
+        live_risk = self.db.kv_get("orbit_risk", {})
+        for nid, r in (live_risk.items() if isinstance(live_risk, dict) else ()):
+            if isinstance(r, dict):
+                risk_map[nid] = max(risk_map.get(nid, 0.0), float(r.get("risk_pct", 0.0) or 0.0))
 
         rules = list(DEFAULT_LIVE_GUARDRAILS)
         extra_adopted = self.db.kv_get("adopted_postmortem_rules", [])

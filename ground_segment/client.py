@@ -252,7 +252,7 @@ class SpaceRaceClient:
                 debt = float(telem.get("credit_debt", 0.0) or 0.0)
                 inflight = sum(amt for _, amt in self._inflight_spends)
                 fortress = max(self.config.fortress_reserve_usd, 0.20 * cash)
-                if debt > 1.0:
+                if debt > self.config.growth_debt_cap_usd + 1.0:
                     msg = f"TreasuryGuard blocked ${est_spend:,.0f} spend ({idempotency_key}): carrying ${debt:,.0f} debt"
                     log.warning(msg)
                     self.db.log_agent_decision(tick_now, "treasury_guard", "spend_blocked", msg, {"est_spend": est_spend, "debt": debt})

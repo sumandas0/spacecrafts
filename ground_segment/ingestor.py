@@ -17,6 +17,7 @@ _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 from .client import DsnGuardBlockedError, SpaceRaceClient
 from .config import GroundConfig
 from .db import GroundDB
+from .safety_net import BREAKER_RESET_KEY, EPOCH_CHANGED_KEY
 
 log = logging.getLogger("spacerace.ingestor")
 
@@ -46,6 +47,14 @@ class StreamIngestor:
                 return cursor
         return cursor
 
+    def note_hello(self, stored_epoch: int, srv_epoch: int, srv_tick: int) -> None:
+        """Safety-net bookkeeping for a hello, before any resync replays old flights."""
+        # Arm the launch breaker from the first live tick: backfilled or restored failures must not trip it.
+        if self.db.kv_get(BREAKER_RESET_KEY) is None:
+            self.db.kv_set(BREAKER_RESET_KEY, srv_tick)
+        if stored_epoch != 0 and srv_epoch != stored_epoch:
+            self.db.kv_set(EPOCH_CHANGED_KEY, {"from": stored_epoch, "to": srv_epoch, "tick": srv_tick})
+
     async def run_forever(self) -> None:
         epoch, last_seq, _ = self.db.get_cursor()
         backoff = 0.5
@@ -72,6 +81,7 @@ class StreamIngestor:
                             srv_latest = int(msg["latest_seq"])
                             srv_tick = int(msg.get("current_tick", 0))
                             evicted = msg.get("buffer_evicted_before_seq")
+                            self.note_hello(epoch, srv_epoch, srv_tick)
 
                             if not self.db.has_cursor():
                                 # First boot of a fresh DB: adopt the server epoch and replay the

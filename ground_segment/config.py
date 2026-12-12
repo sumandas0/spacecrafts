@@ -26,6 +26,10 @@ class GroundConfig:
     enable_site_overclock: bool = False
     fortress_reserve_usd: float = 1_000_000.0
     kelly_cap_frac: float = 0.15
+    # Venture credit carried for growth while cashflow is below growth_repay_cashflow_usd (0 = debt-free mode)
+    growth_debt_cap_usd: float = 2_400_000.0
+    growth_repay_cashflow_usd: float = 25_000.0
+    db_snapshot_url: str = ""  # full blob URL with a container SAS; anything not https:// disables snapshots
 
     @property
     def ws_url(self) -> str:
@@ -53,4 +57,7 @@ class GroundConfig:
             enable_site_overclock=os.environ.get("ENABLE_SITE_OVERCLOCK", "false").lower() in ("1", "true", "yes"),
             fortress_reserve_usd=float(os.environ.get("FORTRESS_RESERVE_USD", "1000000")),
             kelly_cap_frac=float(os.environ.get("KELLY_CAP_FRAC", "0.15")),
+            growth_debt_cap_usd=float(os.environ.get("GROWTH_DEBT_CAP_USD", "2400000")),
+            growth_repay_cashflow_usd=float(os.environ.get("GROWTH_REPAY_CASHFLOW_USD", "25000")),
+            db_snapshot_url=os.environ.get("DB_SNAPSHOT_URL", ""),
         )

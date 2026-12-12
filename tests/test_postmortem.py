@@ -174,7 +174,7 @@ def test_live_guardrails_handle_blackout_debt_and_concentration() -> None:
     telem = {
         "tick": 2100,
         "cash_usd": 1_250_000.0,
-        "credit_debt": 450_000.0,
+        "credit_debt": 2_600_000.0,
         "assemblies": [
             {"assembly_id": "asm-blackout", "node_id": "llo_depot", "health": None, "bus_temp_k": None},
             *[
@@ -193,7 +193,10 @@ def test_live_guardrails_handle_blackout_debt_and_concentration() -> None:
 
 
 @pytest.mark.asyncio
-async def test_supervisor_enforces_postmortem_guardrails_and_concentration_cap(tmp_path: Path) -> None:
+async def test_supervisor_enforces_postmortem_guardrails_and_concentration_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ground_segment import safety_net
     from ground_segment.config import GroundConfig
     from ground_segment.db import GroundDB
     from ground_segment.explorator import ExploratorGuild
@@ -237,6 +240,8 @@ async def test_supervisor_enforces_postmortem_guardrails_and_concentration_cap(t
         fortress_reserve_usd=1_000_000.0,
         anthropic_api_key="",
     )
+    # The loop starts mid-match at tick 215: without this the boot quiet window, not the guardrail, holds expansion.
+    monkeypatch.setattr(safety_net, "BOOT_QUIET_TICKS", 0)
     client = _RecordingClient(db)
     fl = DeterministicFastLoop(cfg, db, client)  # type: ignore[arg-type]
     try:

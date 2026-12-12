@@ -25,15 +25,23 @@ set -euo pipefail
 #   AZURE_IMAGE_REPO (default: ground-segment)
 #   IMAGE_TAG (default: v<UTC timestamp>, unique per deploy)
 #   AZURE_ADMIN_GROUP_ID (optional: Azure Admin Entra group object ID for AcrPush / Blob Data Contributor)
-#   AZURE_STORAGE_ACCOUNT (optional: existing storage account in hack-rg for Blob Data Contributor RBAC)
+#   AZURE_STORAGE_ACCOUNT (default: first storage account in hack-rg; holds the durable DB snapshot blob
+#                          'groundseg/ground_segment.db' that survives revisions. None found = ephemeral DB.)
 #   ANTHROPIC_API_KEY, DURABLE_API_KEY, ENABLE_SITE_OVERCLOCK (default: false)
+#
+# Deploy safety gates (checked before any build or resource change):
+#   ALLOW_AFTER_FREEZE=1   deploy at or after the 14:30 local-time code freeze
+#   FORCE_DEPLOY=1         deploy while the live app's /status reports active_workflows > 0
+#   STATUS_TIMEOUT_S       per-request /status timeout in seconds (default: 5)
+#   HEALTH_TRIES           post-deploy /status polls until healthy (default: 12)
+#   HEALTH_INTERVAL_S      seconds between post-deploy polls (default: 5)
 
 CHECK_ONLY=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --check-only) CHECK_ONLY=true ;;
     -h|--help)
-      sed -n '3,28p' "$0"
+      sed -n '4,/^$/p' "$0"
       exit 0
       ;;
     *)
@@ -110,6 +118,17 @@ if ! LOC=$(az group show --name "$RG" --query location --output tsv --only-show-
 fi
 echo "Using existing resource group '${RG}' in region '${LOC}'."
 
+# Durable DB snapshots: reuse the resource group's storage account unless one is named explicitly,
+# so a deploy that forgets AZURE_STORAGE_ACCOUNT cannot silently fall back to an ephemeral DB.
+if [ -z "$STORAGE_ACCOUNT" ]; then
+  STORAGE_ACCOUNT=$(az storage account list --resource-group "$RG" --query "[0].name" --output tsv --only-show-errors 2>/dev/null || true)
+fi
+if [ -n "$STORAGE_ACCOUNT" ]; then
+  echo "Durable DB snapshots: storage account '${STORAGE_ACCOUNT}' (container 'groundseg')."
+else
+  echo "WARNING: no storage account in '${RG}'; the ground-segment DB will be wiped on every revision."
+fi
+
 # 3. Confirm required subscription resource providers are Registered (async bootstrap does not wait)
 REQUIRED_PROVIDERS="Microsoft.App Microsoft.ContainerRegistry Microsoft.ManagedIdentity Microsoft.OperationalInsights"
 if [ -n "$STORAGE_ACCOUNT" ]; then
@@ -131,6 +150,31 @@ fi
 if [ "$CHECK_ONLY" = "true" ]; then
   echo "Preflight check passed: Azure login, '${RG}' (${LOC}), and required resource providers are ready."
   exit 0
+fi
+
+fetch_status() {
+  curl --silent --fail --max-time "${STATUS_TIMEOUT_S:-5}" "https://$1/status" 2>/dev/null
+}
+
+# 3b. Deploy gates: refuse before any build or resource change when a deploy would hurt the live run
+NOW_HHMM=$(date +%H%M)
+if [ "$((10#$NOW_HHMM))" -ge 1430 ] && [ "${ALLOW_AFTER_FREEZE:-}" != "1" ]; then
+  fail "Local time ${NOW_HHMM:0:2}:${NOW_HHMM:2:2} is at or after the 14:30 code freeze. Re-run with ALLOW_AFTER_FREEZE=1 to override."
+fi
+
+if PRE_FQDN=$(az containerapp show --resource-group "$RG" --name "$APP" --query properties.configuration.ingress.fqdn --output tsv --only-show-errors 2>/dev/null) \
+  && [ -n "$PRE_FQDN" ]; then
+  if PRE_STATUS=$(fetch_status "$PRE_FQDN") \
+    && ACTIVE_WORKFLOWS=$(printf '%s' "$PRE_STATUS" | python3 -c 'import json,sys; v=json.load(sys.stdin).get("active_workflows") or 0; print(len(v) if isinstance(v, list) else int(v))' 2>/dev/null); then
+    echo "Live app https://${PRE_FQDN}/status reports active_workflows=${ACTIVE_WORKFLOWS}."
+    if [ "$ACTIVE_WORKFLOWS" -gt 0 ] && [ "${FORCE_DEPLOY:-}" != "1" ]; then
+      fail "Live app has ${ACTIVE_WORKFLOWS} active workflow(s); a deploy now restarts the supervisor mid-flight. Re-run with FORCE_DEPLOY=1 to override."
+    fi
+  else
+    echo "Note: https://${PRE_FQDN}/status did not answer; no live run to protect, continuing."
+  fi
+else
+  echo "Note: Container App '${APP}' does not exist yet; no live run to protect, continuing."
 fi
 
 # 4. Ensure ACR exists with admin keys DISABLED (Entra RBAC only)
@@ -182,10 +226,17 @@ UAMI_CLIENT_ID=$(az identity show --resource-group "$RG" --name "$IDENTITY" --qu
 
 ensure_role_assignment "$UAMI_PRINCIPAL_ID" "ServicePrincipal" "AcrPull" "$ACR_ID"
 
+SNAPSHOT_URL="unset"
 if [ -n "$STORAGE_ACCOUNT" ]; then
   STORAGE_ID=$(az storage account show --resource-group "$RG" --name "$STORAGE_ACCOUNT" --query id --output tsv --only-show-errors) \
     || fail "Storage account '${STORAGE_ACCOUNT}' not found in '${RG}'."
   ensure_role_assignment "$UAMI_PRINCIPAL_ID" "ServicePrincipal" "Storage Blob Data Contributor" "$STORAGE_ID"
+  az storage container create --account-name "$STORAGE_ACCOUNT" --name groundseg --auth-mode key --only-show-errors >/dev/null
+  SNAPSHOT_EXPIRY=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) + d.timedelta(days=5)).strftime("%Y-%m-%dT%H:%MZ"))')
+  SNAPSHOT_SAS=$(az storage container generate-sas --account-name "$STORAGE_ACCOUNT" --name groundseg --permissions rcw \
+    --expiry "$SNAPSHOT_EXPIRY" --https-only --auth-mode key --output tsv --only-show-errors) \
+    || fail "Could not create a SAS for container 'groundseg' in '${STORAGE_ACCOUNT}'."
+  SNAPSHOT_URL="https://${STORAGE_ACCOUNT}.blob.core.windows.net/groundseg/ground_segment.db?${SNAPSHOT_SAS}"
   if [ -n "$ADMIN_GROUP_ID" ]; then
     ensure_role_assignment "$ADMIN_GROUP_ID" "Group" "Storage Blob Data Contributor" "$STORAGE_ID"
   fi
@@ -225,6 +276,7 @@ if ! az containerapp show --resource-group "$RG" --name "$APP" --only-show-error
       spacerace-token="${SPACERACE_API_TOKEN}" \
       anthropic-key="${ANTHROPIC_API_KEY:-unset}" \
       durable-key="${DURABLE_API_KEY:-unset}" \
+      db-snapshot-url="${SNAPSHOT_URL}" \
     --env-vars \
       SPACERACE_API_URL="${SPACERACE_API_URL}" \
       SPACERACE_API_TOKEN=secretref:spacerace-token \
@@ -235,6 +287,11 @@ if ! az containerapp show --resource-group "$RG" --name "$APP" --only-show-error
       AZURE_STORAGE_ACCOUNT="${STORAGE_ACCOUNT}" \
       ENABLE_SITE_OVERCLOCK="${ENABLE_SITE_OVERCLOCK:-true}" \
       FORTRESS_RESERVE_USD="${FORTRESS_RESERVE_USD:-1000000}" \
+      GROWTH_DEBT_CAP_USD="${GROWTH_DEBT_CAP_USD:-2600000}" \
+      LUNAR_CAPITAL_RESERVE_USD="${LUNAR_CAPITAL_RESERVE_USD:-0}" \
+      BOOT_QUIET_TICKS="${BOOT_QUIET_TICKS:-0}" \
+      MAX_DEPLOY_COLLISION_RISK_PCT="${MAX_DEPLOY_COLLISION_RISK_PCT:-60}" \
+      DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
 else
   echo "Updating existing Container App '${APP}' to image '${IMAGE}'..."
@@ -245,6 +302,7 @@ else
       spacerace-token="${SPACERACE_API_TOKEN}" \
       anthropic-key="${ANTHROPIC_API_KEY:-unset}" \
       durable-key="${DURABLE_API_KEY:-unset}" \
+      db-snapshot-url="${SNAPSHOT_URL}" \
     --only-show-errors >/dev/null
   az containerapp update \
     --resource-group "$RG" \
@@ -262,9 +320,33 @@ else
       AZURE_STORAGE_ACCOUNT="${STORAGE_ACCOUNT}" \
       ENABLE_SITE_OVERCLOCK="${ENABLE_SITE_OVERCLOCK:-true}" \
       FORTRESS_RESERVE_USD="${FORTRESS_RESERVE_USD:-1000000}" \
+      GROWTH_DEBT_CAP_USD="${GROWTH_DEBT_CAP_USD:-2600000}" \
+      LUNAR_CAPITAL_RESERVE_USD="${LUNAR_CAPITAL_RESERVE_USD:-0}" \
+      BOOT_QUIET_TICKS="${BOOT_QUIET_TICKS:-0}" \
+      MAX_DEPLOY_COLLISION_RISK_PCT="${MAX_DEPLOY_COLLISION_RISK_PCT:-60}" \
+      DB_SNAPSHOT_URL=secretref:db-snapshot-url \
     --only-show-errors >/dev/null
 fi
 
 FQDN=$(az containerapp show --resource-group "$RG" --name "$APP" --query properties.configuration.ingress.fqdn --output tsv --only-show-errors)
 echo "Deployed! Live Mission Control: https://${FQDN}/"
 echo "Health JSON: https://${FQDN}/status"
+
+# 9. Post-deploy health gate: the deploy only counts once /status reports healthy
+HEALTH_TRIES="${HEALTH_TRIES:-12}"
+HEALTH_SUMMARY=""
+for attempt in $(seq 1 "$HEALTH_TRIES"); do
+  if POST_STATUS=$(fetch_status "$FQDN") \
+    && HEALTH_SUMMARY=$(printf '%s' "$POST_STATUS" | python3 -c 'import json,sys; d=json.load(sys.stdin); d.get("healthy") is True or sys.exit(1); print("active_workflows=%s safety_net=%s" % (d.get("active_workflows"), json.dumps(d.get("safety_net"))))' 2>/dev/null); then
+    break
+  fi
+  HEALTH_SUMMARY=""
+  echo "Waiting for healthy /status (${attempt}/${HEALTH_TRIES})..."
+  if [ "$attempt" -lt "$HEALTH_TRIES" ]; then
+    sleep "${HEALTH_INTERVAL_S:-5}"
+  fi
+done
+if [ -z "$HEALTH_SUMMARY" ]; then
+  fail "https://${FQDN}/status never reported healthy after ${HEALTH_TRIES} tries. Check: az containerapp logs show --resource-group ${RG} --name ${APP}"
+fi
+echo "Healthy: ${HEALTH_SUMMARY}"

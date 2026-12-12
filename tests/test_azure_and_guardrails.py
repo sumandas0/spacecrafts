@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
+from typing import Dict, Tuple
 
 from ground_segment.client import SpaceRaceClient
 from ground_segment.config import GroundConfig
@@ -52,15 +54,16 @@ def test_upstream_systems_of_intelligence_artifacts_present() -> None:
         assert sensitive in gitignore
 
 
-def test_deploy_azure_script_free_trial_compliance_with_mock_clis(tmp_path: Path) -> None:
-    """Verify deploy_azure.sh uses hack-rg, checks providers, builds linux/amd64 locally (no az acr build),
-    disables ACR admin keys, and attaches a Managed Identity with AcrPull."""
-    deploy_src = (ROOT / "deploy_azure.sh").read_text(encoding="utf-8")
-    assert "az acr build" not in deploy_src
-    assert "--admin-enabled false" in deploy_src
-    assert "--platform linux/amd64" in deploy_src
-    assert "AcrPull" in deploy_src
+HEALTHY_STATUS = json.dumps({"healthy": True, "active_workflows": 0, "safety_net": {"ops_halt": None}})
 
+
+def _deploy_harness(tmp_path: Path) -> Tuple[Dict[str, str], Path, Path, Path]:
+    """Mock az/docker/curl/date on PATH. Returns (env, calls log, az state file, curl response queue).
+
+    The curl queue holds one /status response per line, consumed in order (the last line repeats);
+    a line `FAIL` makes curl exit 7 (connection refused). The clock is MOCK_HHMM (default 10:00)."""
+    real_date = shutil.which("date")
+    assert real_date is not None
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "calls.log"
@@ -129,12 +132,75 @@ esac
     )
     mock_docker.chmod(mock_docker.stat().st_mode | stat.S_IXUSR)
 
+    status_queue = tmp_path / "status_queue.txt"
+    status_queue.write_text(HEALTHY_STATUS + "\n", encoding="utf-8")
+    mock_curl = bin_dir / "curl"
+    mock_curl.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "curl $*" >> "{log_file}"
+line=$(head -n 1 "{status_queue}")
+if [ "$(wc -l < "{status_queue}")" -gt 1 ]; then
+  tail -n +2 "{status_queue}" > "{status_queue}.tmp"
+  mv "{status_queue}.tmp" "{status_queue}"
+fi
+if [ "$line" = "FAIL" ]; then exit 7; fi
+printf '%s\\n' "$line"
+""",
+        encoding="utf-8",
+    )
+    mock_curl.chmod(mock_curl.stat().st_mode | stat.S_IXUSR)
+
+    mock_date = bin_dir / "date"
+    mock_date.write_text(
+        f"""#!/usr/bin/env bash
+if [ "$*" = "+%H%M" ]; then echo "${{MOCK_HHMM:-1000}}"; exit 0; fi
+exec "{real_date}" "$@"
+""",
+        encoding="utf-8",
+    )
+    mock_date.chmod(mock_date.stat().st_mode | stat.S_IXUSR)
+
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["AZURE_ACR"] = "acrtest01"
     env["IMAGE_TAG"] = "vtest1"
     env["SPACERACE_API_URL"] = "https://match.example.com"
     env["SPACERACE_API_TOKEN"] = "sr-test-token"
+    env["HEALTH_INTERVAL_S"] = "0"
+    for override in ("ALLOW_AFTER_FREEZE", "FORCE_DEPLOY", "HEALTH_TRIES", "MOCK_HHMM"):
+        env.pop(override, None)
+    return env, log_file, state_file, status_queue
+
+
+def _run_deploy(env: Dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(ROOT / "deploy_azure.sh")],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _live_app_harness(tmp_path: Path, *statuses: str) -> Tuple[Dict[str, str], Path]:
+    """All Azure resources already exist (a live app is running); curl answers `statuses` in order."""
+    env, log_file, state_file, status_queue = _deploy_harness(tmp_path)
+    state_file.write_text("acr\nid\nenv\napp\n", encoding="utf-8")
+    status_queue.write_text("".join(s + "\n" for s in statuses), encoding="utf-8")
+    return env, log_file
+
+
+def test_deploy_azure_script_free_trial_compliance_with_mock_clis(tmp_path: Path) -> None:
+    """Verify deploy_azure.sh uses hack-rg, checks providers, builds linux/amd64 locally (no az acr build),
+    disables ACR admin keys, and attaches a Managed Identity with AcrPull."""
+    deploy_src = (ROOT / "deploy_azure.sh").read_text(encoding="utf-8")
+    assert "az acr build" not in deploy_src
+    assert "--admin-enabled false" in deploy_src
+    assert "--platform linux/amd64" in deploy_src
+    assert "AcrPull" in deploy_src
+
+    env, log_file, _, _ = _deploy_harness(tmp_path)
 
     # 1. Fail fast when a provider is still Registering
     env_unready = dict(env, MOCK_PROVIDER_STATE="Registering")
@@ -172,6 +238,71 @@ esac
     assert "docker push acrtest01.azurecr.io/ground-segment:vtest1" in calls
     assert "az containerapp create " in calls
     assert "az containerapp update " in calls
+    assert "Healthy: active_workflows=0" in res_update.stdout
+
+
+def test_deploy_refused_while_live_app_has_active_workflows(tmp_path: Path) -> None:
+    busy = json.dumps({"healthy": True, "active_workflows": 2})
+    env, log_file = _live_app_harness(tmp_path, busy)
+
+    res = _run_deploy(env)
+
+    assert res.returncode != 0
+    assert "2 active workflow" in res.stderr
+    assert "FORCE_DEPLOY=1" in res.stderr
+    calls = log_file.read_text(encoding="utf-8")
+    assert "docker build" not in calls
+    assert "az containerapp update" not in calls
+
+
+def test_force_deploy_overrides_active_workflows(tmp_path: Path) -> None:
+    busy = json.dumps({"healthy": True, "active_workflows": 2})
+    env, log_file = _live_app_harness(tmp_path, busy)
+
+    res = _run_deploy(dict(env, FORCE_DEPLOY="1"))
+
+    assert res.returncode == 0, res.stderr + res.stdout
+    calls = log_file.read_text(encoding="utf-8")
+    assert "docker build" in calls
+    assert "az containerapp update" in calls
+
+
+def test_deploy_refused_after_code_freeze_unless_overridden(tmp_path: Path) -> None:
+    env, log_file = _live_app_harness(tmp_path, HEALTHY_STATUS)
+
+    refused = _run_deploy(dict(env, MOCK_HHMM="1431"))
+    assert refused.returncode != 0
+    assert "14:31" in refused.stderr
+    assert "ALLOW_AFTER_FREEZE=1" in refused.stderr
+    assert "docker build" not in log_file.read_text(encoding="utf-8")
+
+    allowed = _run_deploy(dict(env, MOCK_HHMM="1431", ALLOW_AFTER_FREEZE="1"))
+    assert allowed.returncode == 0, allowed.stderr + allowed.stdout
+    calls = log_file.read_text(encoding="utf-8")
+    assert "docker build" in calls
+    assert "az containerapp update" in calls
+
+
+def test_deploy_proceeds_when_live_status_unreachable(tmp_path: Path) -> None:
+    env, log_file = _live_app_harness(tmp_path, "FAIL", HEALTHY_STATUS)
+
+    res = _run_deploy(env)
+
+    assert res.returncode == 0, res.stderr + res.stdout
+    calls = log_file.read_text(encoding="utf-8")
+    assert "docker build" in calls
+    assert "az containerapp update" in calls
+
+
+def test_deploy_fails_when_app_never_reports_healthy(tmp_path: Path) -> None:
+    unhealthy = json.dumps({"healthy": False, "active_workflows": 0})
+    env, log_file = _live_app_harness(tmp_path, unhealthy)
+
+    res = _run_deploy(env)
+
+    assert res.returncode != 0
+    assert "never reported healthy" in res.stderr
+    assert "az containerapp update" in log_file.read_text(encoding="utf-8")
 
 
 def test_fast_loop_fortress_and_kelly_guardrails(tmp_path: Path) -> None:
