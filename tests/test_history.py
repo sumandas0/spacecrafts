@@ -324,3 +324,57 @@ def test_bets_cli_builds_a_queue_offline(tmp_path: Path, capsys: Any, monkeypatc
     assert advise.main(["--inputs-file", str(f), "--db", db, "--scan-ticks", "8", "bets"]) == 0
     text = capsys.readouterr().out
     assert "[rejected] open-market:rare_metals" in text and "Advisory only" in text
+
+
+# ---- fixes from the unattended-run review -------------------------------------------------------
+
+def test_malformed_packet_is_kept_raw_and_does_not_stall_the_cursor(tmp_path) -> None:
+    from ground_segment.history.recorder import keep_raw_on_parse_failure
+    from ground_segment.history.store import HistoryStore
+
+    store = HistoryStore(str(tmp_path / "h.db"))
+    try:
+        keep_raw_on_parse_failure(store.db)
+        store.db.persist_packet(1, {"seq": 7, "tick": 50, "kind": "order_fill", "data": {"unexpected": True}})
+        assert store.conn.execute("SELECT kind FROM stream_packets WHERE seq = 7").fetchone()["kind"] == "order_fill"
+        assert store.db.get_cursor() == (1, 7, 50)                   # the listener moves on to the next packet
+    finally:
+        store.close()
+
+
+def test_sampler_survives_a_failing_feed_and_a_rollback(tmp_path) -> None:
+    import asyncio
+
+    from ground_segment.history.recorder import PublicFeedSampler
+    from ground_segment.history.store import HistoryStore
+
+    class Client:
+        tick, calls = 100, []
+
+        async def macro_market(self):
+            return {"tick": self.tick, "sectors": []}
+
+        async def leaderboard(self):
+            self.calls.append("leaderboard")
+            return {"tick": self.tick, "leaderboard": []}
+
+        async def catalog(self):
+            raise RuntimeError("catalog down")
+
+        async def rfps(self):
+            self.calls.append("rfps")
+            return {"tick": self.tick, "rfps": []}
+
+        orderbook = contracts = listings = rfps
+
+    store = HistoryStore(str(tmp_path / "h.db"))
+    try:
+        client = Client()
+        sampler = PublicFeedSampler(client, store, every_ticks=10, market_feeds=True)
+        assert asyncio.run(sampler.sample_once()) == 100            # the failing catalog did not stop the other feeds
+        assert client.calls.count("rfps") == 4 and sampler.samples == 1
+        assert asyncio.run(sampler.sample_once()) is None           # and the next poll does not refetch everything
+        client.tick = 60                                            # server rollback: the tick goes backwards
+        assert asyncio.run(sampler.sample_once()) == 60
+    finally:
+        store.close()

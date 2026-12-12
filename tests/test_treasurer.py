@@ -227,3 +227,76 @@ def test_approve_cli_logs_every_answer(tmp_path: Path, capsys: Any, monkeypatch:
     log = s.spend_checks()
     s.close()
     assert [(c["id"], c["approved"], c["usd"], c["destination"]) for c in log] == [(2, 0, 2_500_000.0, ""), (1, 1, 400_000.0, "geo_ring")]
+
+
+# ---- fixes from the unattended-run review -------------------------------------------------------
+
+def test_burn_counts_loan_repayments_but_not_borrowing() -> None:
+    b = tr.Burn(100, 4_000.0, 1_000.0, 1_100_000.0, 500_000.0, 1_000_000.0, repaid_usd_per_tick=5_000.0)
+    assert b.net_usd_per_tick == pytest.approx(-2_000.0)             # income 4k, spend 1k, repayments 5k
+    assert b.runway_ticks(1_000_000.0) == pytest.approx(50.0)
+
+
+def test_scrapped_and_departed_assemblies_are_not_losses(tmp_path: Path) -> None:
+    s = HistoryStore(str(tmp_path / "h.db"))
+    try:
+        def pulse(seq: int, tick: int, ids: Any) -> None:
+            s.db.persist_packet(1, {"seq": seq, "tick": tick, "kind": "telemetry_pulse", "data": {
+                "tick": tick, "cash": 2e6, "credit_debt": 0.0, "assemblies": [
+                    {"assembly_id": i, "label": i, "node_id": "leo_return", "health": 0.9, "in_transit": i == "asm-3" and tick == 11}
+                    for i in ids]}})
+        pulse(1, 10, ["asm-1", "asm-2", "asm-3"])
+        pulse(2, 11, ["asm-1", "asm-2", "asm-3"])
+        pulse(3, 12, [])
+        s.db.persist_packet(1, {"seq": 4, "tick": 12, "kind": "action_receipt", "data": {
+            "ok": True, "tick": 12, "summary": "scrapped 'old_stage' (asm-1) at leo_return -> +4.0t metals"}})
+        pulses = s.packets(0, kinds=["telemetry_pulse"])
+        assert {a["assembly_id"] for a in tr.postmortem.find_losses(pulses)} == {"asm-1", "asm-2", "asm-3"}
+        assert [a["assembly_id"] for a in tr.real_losses(s, pulses)] == ["asm-2"]   # scrapped and departed ones dropped
+        s.conn.execute("UPDATE stream_packets SET payload_json = REPLACE(payload_json, '0.9', '0.1')")
+        s.conn.commit()
+        wrecks = tr.real_losses(s, s.packets(0, kinds=["telemetry_pulse"]))
+        assert [a["assembly_id"] for a in wrecks] == ["asm-1", "asm-2"]            # a scrapped wreck is still a loss
+    finally:
+        s.close()
+
+
+def test_receipts_from_a_rolled_back_timeline_are_ignored(tmp_path: Path) -> None:
+    s = HistoryStore(str(tmp_path / "h.db"))
+    try:
+        def receipt(epoch: int, seq: int, tick: int, text: str) -> None:
+            s.db.persist_packet(epoch, {"seq": seq, "tick": tick, "kind": "action_receipt",
+                                        "data": {"ok": True, "tick": tick, "summary": text}})
+        receipt(1, 1, 100, "repaid $10 venture credit (remaining debt $90)")
+        receipt(1, 2, 120, "repaid $999 venture credit (remaining debt $0)")      # the server then rolled back to tick 110
+        receipt(2, 3, 110, "repaid $20 venture credit (remaining debt $70)")
+        kept = [(r["tick"], r["summary"].split()[1]) for r in tr._receipts(s, 0, 500)]
+        assert kept == [(100, "$10"), (110, "$20")]
+    finally:
+        s.close()
+
+
+def test_watch_survives_a_failing_check_and_flags_a_stale_recorder(tmp_path: Path, capsys: Any, monkeypatch: Any) -> None:
+    db = str(tmp_path / "h.db")
+    s = HistoryStore(db)
+    s.db.persist_packet(1, {"seq": 1, "tick": 5, "kind": "telemetry_pulse",
+                            "data": {"tick": 5, "cash": 2e6, "credit_debt": 0.0, "assemblies": []}})
+    s.conn.execute("UPDATE stream_cursor SET updated_at = '2020-01-01 00:00:00'")
+    s.conn.commit()
+    s.close()
+    assert cli.main(["--db", db, "watch", "--interval", "0.01", "--max-checks", "1"]) == 2
+    assert "recorder_stale" in capsys.readouterr().out
+
+    calls = {"n": 0}
+    real = cli.check_once
+
+    def flaky(store: Any, args: Any) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("boom")
+        return real(store, args)
+
+    monkeypatch.setattr(cli, "check_once", flaky)
+    assert cli.main(["--db", db, "watch", "--interval", "0.01", "--max-checks", "2"]) == 2
+    out = capsys.readouterr().out
+    assert "watch_error" in out and calls["n"] == 2                  # the loop went on after the failure

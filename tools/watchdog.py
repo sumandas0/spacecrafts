@@ -154,7 +154,9 @@ def evaluate_stream(
 
     live_ids = {str(a.get("assembly_id")) for a in last.get("assemblies") or [] if isinstance(a, dict)}
     for asm_id in sorted(live_ids):
-        samples = history[asm_id]
+        samples = history.get(asm_id)
+        if not samples:
+            continue
         cur = samples[-1]
         name = f"{cur.get('label') or asm_id} ({asm_id}) @ {cur.get('node_id', '?')}"
         tier = cur.get("link_tier")
@@ -421,7 +423,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     while True:
         try:
             alerts, header = run_once(args, th)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:   # a bad body must not end the watch
             alerts, header = [Alert("warning", "fetch_failed", "network", str(exc))], "=== Watchdog ==="
         if args.json:
             print(json.dumps({"header": header, "alerts": [asdict(a) for a in alerts]}))

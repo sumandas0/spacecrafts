@@ -42,9 +42,12 @@ def load_catalog(args: argparse.Namespace) -> Dict[str, Any]:
             finally:
                 await mcp.aclose()
 
-        cat = asyncio.run(read())
-        if isinstance(cat, dict) and cat.get("nodes"):
-            return cat
+        try:
+            cat = asyncio.run(read())
+            if isinstance(cat, dict) and cat.get("nodes"):
+                return cat
+        except Exception as exc:  # noqa: BLE001 - fall back to the public catalog
+            print(f"hosted MCP catalog read failed ({exc!r}); using GET /v1/catalog", file=sys.stderr)
     import httpx
 
     return httpx.get(f"{API}/v1/catalog", headers={"Accept-Encoding": "gzip"}, timeout=60).json()

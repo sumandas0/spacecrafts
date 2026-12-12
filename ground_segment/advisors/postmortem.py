@@ -163,7 +163,8 @@ def find_losses(pulses: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         for a in _off_earth(p["data"]):
             last_seen[str(a.get("assembly_id"))] = {
                 "assembly_id": a.get("assembly_id"), "label": a.get("label"), "node_id": a.get("node_id"),
-                "last_tick": p["tick"], "last_health": a.get("health"), "last_bus_temp_k": a.get("bus_temp_k")}
+                "last_tick": p["tick"], "last_health": a.get("health"), "last_bus_temp_k": a.get("bus_temp_k"),
+                "in_transit": bool(a.get("in_transit"))}
     if not pulses:
         return []
     alive = {str(a.get("assembly_id")) for a in pulses[-1]["data"].get("assemblies") or []}

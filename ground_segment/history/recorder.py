@@ -9,6 +9,7 @@ supervisor, and it writes to its own database file.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -60,18 +61,30 @@ class PublicFeedSampler:
         """Take one sample if enough ticks have passed. Returns the sampled tick, or None if skipped."""
         macro = await self.client.macro_market()
         tick = int(macro.get("tick", 0))
-        if not force and tick - self._last_tick < self.every_ticks:
+        # `0 <= ... <` so a server rollback (tick goes backwards) samples at once instead of waiting
+        # for the game to pass the old tick again.
+        if not force and 0 <= tick - self._last_tick < self.every_ticks:
             return None
         self.store.record_macro(macro)
         self.store.record_leaderboard(await self.client.leaderboard())
-        if self.samples % self.slow_factor == 0:
-            self.store.record_node_risk(await self.client.catalog())
-            if self.market_feeds:
-                for kind, fetch in (("rfps", self.client.rfps), ("orderbook", self.client.orderbook),
-                                    ("contracts", self.client.contracts), ("listings", self.client.listings)):
-                    self.store.record_market_feed(kind, tick, await fetch())
+        # Count the sample now: if a slow feed below fails, the next poll must not refetch everything.
+        slow = self.samples % self.slow_factor == 0
         self._last_tick = tick
         self.samples += 1
+        if slow:
+            feeds = [("node_risk", self.client.catalog)]
+            if self.market_feeds:
+                feeds += [("rfps", self.client.rfps), ("orderbook", self.client.orderbook),
+                          ("contracts", self.client.contracts), ("listings", self.client.listings)]
+            for kind, fetch in feeds:
+                try:
+                    body = await fetch()
+                    if kind == "node_risk":
+                        self.store.record_node_risk(body)
+                    else:
+                        self.store.record_market_feed(kind, tick, body)
+                except Exception as exc:  # noqa: BLE001 - one failing feed must not cost the others
+                    log.warning("feed %s failed at tick %s: %s", kind, tick, exc)
         return tick
 
     async def run_forever(self, stop: asyncio.Event, poll_seconds: float = 5.0) -> None:
@@ -86,8 +99,35 @@ class PublicFeedSampler:
                 pass
 
 
+def keep_raw_on_parse_failure(db: Any) -> None:
+    """If a packet cannot be parsed into the typed tables, still keep its raw row and move the cursor.
+
+    Without this, one malformed packet rolls back its own raw insert, the cursor stays put, and the
+    listener re-fetches the same packet until it leaves the server's ring, recording nothing meanwhile.
+    """
+    original = db.persist_packet
+
+    def persist(epoch: int, pkt: Dict[str, Any]) -> int:
+        try:
+            return original(epoch, pkt)
+        except Exception as exc:  # noqa: BLE001
+            seq, tick = int(pkt["seq"]), int(pkt.get("tick") or 0)
+            log.error("packet seq=%s kind=%s kept raw only; typed insert failed: %r", seq, pkt.get("kind"), exc)
+            with db.conn:
+                db.conn.execute(
+                    "INSERT OR IGNORE INTO stream_packets (stream_epoch, seq, tick, kind, payload_json) VALUES (?, ?, ?, ?, ?)",
+                    (epoch, seq, tick, str(pkt.get("kind", "unknown")), json.dumps(pkt.get("data", {}))))
+            cur_epoch, cur_seq, cur_tick = db.get_cursor()
+            same = epoch == cur_epoch
+            db.set_cursor(epoch, max(cur_seq, seq) if same else seq, max(cur_tick, tick) if same else tick)
+            return seq
+
+    db.persist_packet = persist
+
+
 async def run_recorder(config: GroundConfig, db_path: str, every_ticks: int = 10, stop: Optional[asyncio.Event] = None) -> None:
     store = HistoryStore(db_path)
+    keep_raw_on_parse_failure(store.db)
     client = ListenOnlyClient(config, store.db)
     ingestor = StreamIngestor(config, store.db, client)
     sampler = PublicFeedSampler(client, store, every_ticks=every_ticks, market_feeds=True)

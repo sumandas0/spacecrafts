@@ -111,25 +111,52 @@ def _print_alerts(alerts: List[Dict[str, Any]], rules: List[Dict[str, Any]]) -> 
         print(f"[CRITICAL] rule #{r['id']} {r['title']}: now {r['value']:g}\n    do: {r['action']}")
 
 
+STALE_SECONDS = 120.0
+
+
+def recorder_alert(store: HistoryStore) -> List[Dict[str, Any]]:
+    """A critical alert when no packet has been stored for a while: every other line would be old news."""
+    row = store.conn.execute(
+        "SELECT (julianday('now') - julianday(updated_at)) * 86400.0 AS age FROM stream_cursor WHERE id = 1").fetchone()
+    age = row["age"] if row else None
+    if age is not None and age <= STALE_SECONDS:
+        return []
+    return [{"severity": "critical", "code": "recorder_stale", "tick": store.tick_range()[1],
+             "message": ("no packet recorded yet" if age is None else f"last packet was recorded {age:.0f}s ago")
+                        + "; everything below describes old data",
+             "action": "restart the recorder (tools/swarm.py run does this by itself)"}]
+
+
 def check_once(store: HistoryStore, args: argparse.Namespace) -> int:
     alerts = treasurer.alerts(store, company_id=args.company_id) + treasurer.market_alerts(store, args.company_id)
+    if getattr(args, "interval", 0) > 0:      # only a running watch expects a live recorder
+        alerts = recorder_alert(store) + alerts
     rules = postmortem.check_rules(store, store.rules("adopted"))
     if args.json:
         print(json.dumps({"tick": store.tick_range()[1], "alerts": alerts, "rules": rules}))
     else:
         print(f"--- tick {store.tick_range()[1]}", end="")
         _print_alerts(alerts, rules)
+    sys.stdout.flush()                        # a warning must reach the log now, not a few checks later
     if rules or any(a["severity"] == "critical" for a in alerts):
         return 2
     return 1 if any(a["severity"] == "warning" for a in alerts) else 0
 
 
 def cmd_watch(args: argparse.Namespace, store: HistoryStore) -> int:
-    code = check_once(store, args)
-    while args.interval > 0:
+    if args.interval <= 0:
+        return check_once(store, args)
+    code, checks = 0, 0
+    while True:                               # unattended: one bad check must not end the watch
+        try:
+            code = check_once(store, args)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[CRITICAL] watch_error: this check failed and was skipped: {exc!r}", flush=True)
+            code = 2
+        checks += 1
+        if getattr(args, "max_checks", 0) and checks >= args.max_checks:
+            return code
         time.sleep(args.interval)
-        code = check_once(store, args)
-    return code
 
 
 def cmd_approve(args: argparse.Namespace, store: HistoryStore) -> int:
@@ -165,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.set_defaults(fn=cmd_report)
     wa = sub.add_parser("watch", help="Money warnings plus adopted post-mortem rules")
     wa.add_argument("--interval", type=float, default=0.0, help="Repeat every N seconds (0 = once)")
+    wa.add_argument("--max-checks", type=int, default=0, help="Stop after this many checks (0 = never)")
     wa.set_defaults(fn=cmd_watch)
     ap = sub.add_parser("approve", help="Ask before a purchase: exit 0 approved, 1 refused")
     ap.add_argument("--usd", type=float, required=True, help="Total cost of the purchase or flight")

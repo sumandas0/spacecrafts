@@ -479,3 +479,10 @@
 - **Locks:** `GIT_OPS` (one push; released)
 - **Details:** Runs from a separate checkout against my local `history.db`; logs in `agent_logs/swarm/` (git-ignored); status in `swarm_status.json`. Stop it with `pkill -f tools/swarm.py` (it stops its children).
 - **Status:** `DONE`
+
+### [2026-12-12 13:58] `claude-advisory` — `DONE`
+- **Task:** Pre-autonomy review. (1) Fixed ten defects in the advisory agents found by a read-only bug hunt. (2) Wrote `docs/UNATTENDED_RUN_LOOSE_ENDS.md`: loose ends in the live supervisor for the `SHARED_CORE` / `AZURE_DEPLOY` holder. No supervisor file was changed.
+- **Files:** `ground_segment/history/recorder.py`, `ground_segment/advisors/treasurer.py`, `ground_segment/advisors/postmortem.py` (one field in `find_losses`), `tools/treasury.py`, `tools/watchdog.py`, `tools/explore.py`, `tests/test_treasurer.py`, `tests/test_history.py`, `docs/UNATTENDED_RUN_LOOSE_ENDS.md` (new); all released.
+- **Locks:** `GIT_OPS` (one push; released)
+- **Details:** Full suite 141 passed offline. **Read item 1 of the loose-ends file before launches resume:** every launch path binds `ascent_universal_v1` and nothing checks the flight result.
+- **Status:** `RELEASED`
