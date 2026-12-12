@@ -193,9 +193,13 @@ class TechnocratBoard:
 
     async def _call_claude_master(self, dossier: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
         prompt = (
-            "You are THE MASTER of an autonomous Space Race Technocrat Board. "
-            "Health ALWAYS beats greed (wreck = -95% NEV). "
-            "Reply with STRICT JSON only: {\"directive\": \"REPAIR_FIRST|PIVOT_BEAM|EXPAND_CLEAN|HOLD\", "
+            "You are THE MASTER of an autonomous Space Race Technocrat Board targeting 200k+/tick via "
+            "0%-saturated Lunar Zero-G Biopharma ($241.8k/t) at clean llo_depot (0t debris) + shackleton_rim. "
+            "IMPORTANT: LEO orbits (leo_return / leo_freeflyer) have permanent Kessler debris and will NEVER clear; "
+            "our Lunar Biopharma tugs only transit LEO for ~3 ticks on their way to clean llo_depot/shackleton_rim. "
+            "NEVER set quarantine_expansion=true just because LEO collision risk is high or beam/compute are saturated — "
+            "ONLY set quarantine_expansion=true if a permanent station at llo_depot/shackleton_rim is critically sick (<0.55 hp) or overheating (>350K). "
+            "Reply with STRICT JSON only: {\"directive\": \"REPAIR_FIRST|PIVOT_BIOPHARMA|EXPAND_CLEAN|HOLD\", "
             "\"summary\": \"<=120 chars\", \"quarantine_expansion\": bool}.\n"
             f"DOSSIER:\n{json.dumps(dossier)}"
         )

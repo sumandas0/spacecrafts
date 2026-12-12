@@ -162,13 +162,18 @@ class LunarBiopharmaGuild:
         return (debt <= self.config.growth_debt_cap_usd + 1.0) and ((cash - est_cost_usd) >= (fortress + buffer_usd))
 
     def _fleet_health_ok(self, telem: Dict[str, Any]) -> bool:
+        biopharma_only = os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes")
         for asm in telem.get("assemblies", []):
             if asm.get("in_transit"):
+                continue
+            nid = str(asm.get("node_id", ""))
+            # In BIOPHARMA_ONLY mode, transient tugs staging through Kessler LEO must not block Lunar Biopharma launches.
+            if biopharma_only and nid in ("leo_return", "leo_freeflyer", "leo_equatorial"):
                 continue
             info = parse_assembly_comms_health(asm)
             if info["comms_state"] == "BLACKOUT" or info["health"] is None:
                 continue
-            if float(info["health"]) < 0.80:
+            if float(info["health"]) < (0.55 if biopharma_only else 0.80):
                 return False
         return True
 

@@ -313,13 +313,17 @@ class DeterministicFastLoop:
                     ),
                 )
             elif not self._tick_errors:
-                # Even while cash-spend expansion is quarantined, ALWAYS run $0-cash Lunar surface ISRU,
-                # zero-fuel Mass Driver shots, LLO zero_g_biopharma synthesis, and Earth export sells!
+                # Even while general expansion is quarantined, ALWAYS run Lunar surface ISRU,
+                # zero-fuel Mass Driver shots, LLO zero_g_biopharma synthesis, and Earth export sells.
+                # In BIOPHARMA_ONLY mode with zero critical guardrails (e.g. only LEO warnings), keep Lunar Biopharma spawns active!
+                biopharma_only = os.environ.get("BIOPHARMA_ONLY", "").strip().lower() in ("1", "true", "yes")
+                pm_critical = int((pm_report or {}).get("critical_count", 0) or 0) > 0
+                lunar_hold = spawn_hold if (biopharma_only and not pm_critical) else True
                 await self._guarded(
                     "lunar_biopharma_ops",
                     tick,
                     lambda: self.explorator.lunar_biopharma.step(
-                        telem, new_receipts, self.commerce.macro_rankings, spawn_hold=True
+                        telem, new_receipts, self.commerce.macro_rankings, spawn_hold=lunar_hold
                     ),
                 )
 
