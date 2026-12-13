@@ -436,3 +436,112 @@ async def test_adaptive_have_b_clamping_and_capsule_bootstrap_36_98t_cap(tmp_pat
         assert cap_launch["cargo"]["lh2"] == pytest.approx(1.43)
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_stoichiometric_hydrolox_clamp_and_llo_yard_spares_no_stale_kit(tmp_path: Path) -> None:
+    db = GroundDB(str(tmp_path / "lb_stoich.db"))
+    cfg = GroundConfig(api_url="http://mock", api_token="tok", db_path=str(tmp_path / "lb_stoich.db"))
+    client = _FakeClient(db)
+    guild = LunarBiopharmaGuild(cfg, db, client)  # type: ignore[arg-type]
+
+    try:
+        # 1. Stoichiometric clamping: when LH2 is 0t, LOX must also clamp to 0t (never 100% LOX ratio violation)
+        guild._ingest_receipts(
+            [
+                {"ok": False, "summary": "insufficient lox at 'leo_return': need 29.14t, have 15.00t"},
+                {"ok": False, "summary": "insufficient lh2 at 'leo_return': need 3.40t, have 0.00t"},
+            ],
+            tick=7000,
+        )
+        assert guild._clamped_hydrolox_pair(24.0, 4.0, 7001) == (0.0, 0.0)
+
+        # When LH2 is 1.50t (94% = 1.41t -> total 9.86t), LOX scales strictly to 85.7%
+        guild._ingest_receipts(
+            [{"ok": False, "summary": "insufficient lh2 at 'leo_return': need 3.40t, have 1.50t"}],
+            tick=7002,
+        )
+        lox_q, lh2_q = guild._clamped_hydrolox_pair(24.0, 4.0, 7003)
+        assert lox_q > 0 and lh2_q > 0
+        assert abs(lox_q / (lox_q + lh2_q) - 0.857) < 0.01
+
+        # 2. Stranded tug with NO valid kit in DB must NOT spam unknown kit_lloyard_5716
+        def _telem_custom(t: int, cash: float, asms: List[Dict[str, Any]]) -> Dict[str, Any]:
+            d = _base_telem(t, cash=cash)
+            d["assemblies"] = asms
+            return d
+
+        telem_no_yard = _telem_custom(
+            7005,
+            cash=500_000.0,
+            asms=[
+                {"assembly_id": "asm-tug-1", "label": "tug_lloyard_6784", "node_id": STAGING_HUB, "health": 0.99, "fuel_t": 0.0, "in_transit": False}
+            ],
+        )
+        await guild.step(telem_no_yard, [])
+        assert len(client.batches) == 0
+
+        # 3. auto_llo_shipyard_bootstrap packs 0.75t structural_parts + 0.25t avionics, clears stale caps, scavenges 5.14/0.86
+        db.upsert_workflow(
+            "wf-llo-yard-7010",
+            "auto_llo_shipyard_bootstrap",
+            "LAUNCH",
+            {"home_pad": "earth_malindi", "staging_hub": STAGING_HUB, "launch_az_deg": 38.46},
+            {"started_tick": 7010, "mk2_label": "mk2_y", "tug_kit_label": "kit_t", "yard_kit_label": "kit_y"},
+            7010,
+        )
+        await guild.step(
+            _telem_custom(7011, cash=1_500_000.0, asms=[]),
+            [
+                {"ok": True, "created_id": "asm-mk2-y", "summary": "built 'mk2_y' (asm-mk2-y)"},
+                {"ok": True, "created_id": "kit-t-y", "summary": "packed 'kit_t' (kit-t-y)"},
+                {"ok": True, "created_id": "kit-y-y", "summary": "packed 'kit_y' (kit-y-y)"},
+            ],
+        )
+        launch_act = [a for a in client.batches[-1]["actions"] if a["kind"] == "launch_transit"][0]
+        assert launch_act["cargo"]["structural_parts"] == pytest.approx(0.75)
+        assert launch_act["cargo"]["avionics"] == pytest.approx(0.25)
+        assert sum(launch_act["cargo"].values()) == pytest.approx(25.0)
+
+        # Arrival clears stale lh2=1.5t cap, deploys tug, then SCAVENGE uses 5.14/0.86 + full 24/4 pair
+        await guild.step(
+            _telem_custom(
+                7015,
+                cash=1_500_000.0,
+                asms=[{"assembly_id": "asm-mk2-y", "label": "mk2_y", "node_id": STAGING_HUB, "health": 1.0, "in_transit": False}],
+            ),
+            [],
+        )
+        wf = db.list_workflows(active_only=True)[0]
+        await guild.step(
+            _telem_custom(
+                7016,
+                cash=1_500_000.0,
+                asms=[
+                    {"assembly_id": "asm-mk2-y", "label": "mk2_y", "node_id": STAGING_HUB, "health": 1.0, "in_transit": False},
+                    {"assembly_id": "asm-tug-y", "label": wf["context"]["tug_asm_label"], "node_id": STAGING_HUB, "health": 1.0, "in_transit": False},
+                ],
+            ),
+            [],
+        )
+        refuels = [a for a in client.batches[-1]["actions"] if a["kind"] == "refuel_assembly"]
+        assert len(refuels) == 2
+        assert refuels[0]["lox_tonnes"] == pytest.approx(5.14)
+        assert refuels[0]["lh2_tonnes"] == pytest.approx(0.86)
+        assert refuels[1]["lox_tonnes"] == pytest.approx(23.97, abs=0.05)
+        assert refuels[1]["lh2_tonnes"] == pytest.approx(4.0, abs=0.05)
+
+        # TLI carries repair spares to llo_depot
+        await guild.step(
+            _telem_custom(
+                7017,
+                cash=1_500_000.0,
+                asms=[{"assembly_id": "asm-tug-y", "label": wf["context"]["tug_asm_label"], "node_id": STAGING_HUB, "health": 1.0, "in_transit": False}],
+            ),
+            [],
+        )
+        tli_act = [a for a in client.batches[-1]["actions"] if a["kind"] == "launch_transit"][0]
+        assert tli_act["destination_node"] == LLO_HUB
+        assert tli_act["cargo"] == {"structural_parts": 0.75, "avionics": 0.25}
+    finally:
+        db.close()

@@ -66,10 +66,14 @@ MIN_LANDING_FUEL_T = 18.5  # Stoichiometric burnable hydrolox floor (>=2.65t LH2
 HYDROLOX_LOX_FRAC = 0.857
 HYDROLOX_LH2_FRAC = 0.143
 
-# Safe Stage-2 residual scavenge (live HITL gnc-39235 arrived with 10.02t leftover at 37.25t payload)
+# Safe Stage-2 residual scavenge:
+# - 37.25t ISRU launches arrive with ~10.0t residual -> 8.5t scavenge
+# - 43.9t LLO shipyard launches arrive with 7.0-9.9t residual -> 6.0t scavenge
 STAGE2_SCAVENGE_TOTAL_T = 8.5
 STAGE2_SCAVENGE_LOX_T = 7.28
 STAGE2_SCAVENGE_LH2_T = 1.22
+LLO_YARD_STAGE2_SCAVENGE_LOX_T = 5.14
+LLO_YARD_STAGE2_SCAVENGE_LH2_T = 0.86
 
 _INSUFFICIENT_RE = re.compile(
     r"insufficient\s+([a-z0-9_]+).*?need\s+([0-9]+(?:\.[0-9]+)?)\s*t?.*?have\s+([0-9]+(?:\.[0-9]+)?)",
@@ -278,53 +282,64 @@ class LunarBiopharmaGuild:
                 await advance_unless_held(self.db, self._advance_capsule_bootstrap, wf, telem, new_receipts)
 
         # 1a. Auto-deploy any already-delivered LLO shipyard kit once a tug arrives at llo_depot,
-        # and auto-rescue any stranded tug_lloyard sitting idle at leo_return!
+        # and auto-rescue any stranded tug_lloyard sitting idle at leo_return (dynamic kit + strict 6:1 ratio)!
         if not self._has_llo_shipyard(telem):
             llo_tugs = self._find_assemblies(telem, node_id=LLO_HUB, label_tokens=("tug",))
             if llo_tugs:
-                key = f"lunar:llo-auto-deploy-yard:{tick // 8}"
-                if not self.db.has_dispatched(key):
-                    await self.client.dispatch_actions(
-                        key,
-                        [
-                            {"kind": "deploy_kit", "kit_id": "kit_lloyard_5716", "label": "llo_shipyard_1"},
-                            {"kind": "bind_site_autonomy", "assembly_id": "llo_shipyard_1", "program_id": SITE_FDIR_PROGRAM},
-                            {"kind": "set_policy", "assembly_id": "llo_shipyard_1", "recipe": "zero_g_biopharma", "enabled": True, "duty_cycle": 1.48 if self.config.enable_site_overclock else 1.0},
-                        ],
-                        workflow_id="lunar-llo-auto-yard",
-                        current_tick=tick,
-                    )
+                yard_kit_id = self._resolve_stowed_yard_kit(LLO_HUB, tick)
+                if yard_kit_id:
+                    key = f"lunar:llo-auto-deploy-yard:{yard_kit_id}:{tick // 8}"
+                    if not self.db.has_dispatched(key):
+                        await self.client.dispatch_actions(
+                            key,
+                            [
+                                {"kind": "deploy_kit", "kit_id": yard_kit_id, "label": "llo_shipyard_1"},
+                                {"kind": "bind_site_autonomy", "assembly_id": "llo_shipyard_1", "program_id": SITE_FDIR_PROGRAM},
+                                {"kind": "set_policy", "assembly_id": "llo_shipyard_1", "recipe": "zero_g_biopharma", "enabled": True, "duty_cycle": 1.48 if self.config.enable_site_overclock else 1.0},
+                            ],
+                            workflow_id="lunar-llo-auto-yard",
+                            current_tick=tick,
+                        )
             elif not active_wfs:
                 stranded = self._find_assemblies(telem, node_id=STAGING_HUB, label_tokens=("tug_lloyard",))
-                if stranded:
+                yard_kit_id = self._resolve_stowed_yard_kit(STAGING_HUB, tick) if stranded else None
+                if stranded and yard_kit_id:
                     tug = stranded[0]
                     tug_id = str(tug["assembly_id"])
                     fuel_now = float(tug.get("fuel_t", 0.0) or 0.0)
-                    need_t = max(0.0, 34.0 - fuel_now)
-                    lox_add = self._clamped_qty("lox", round(need_t * HYDROLOX_LOX_FRAC, 2), tick, min_t=1.0)
-                    lh2_add = self._clamped_qty("lh2", round(need_t * HYDROLOX_LH2_FRAC, 2), tick, min_t=0.2)
-                    key = f"lunar:rescue-leo-tug:{tug_id}:{tick // 6}"
-                    if not self.db.has_dispatched(key):
-                        acts: List[Dict[str, Any]] = []
-                        if lox_add >= 1.0 and lh2_add >= 0.2:
-                            acts.append({"kind": "refuel_assembly", "assembly_id": tug_id, "lox_tonnes": lox_add, "lh2_tonnes": lh2_add})
-                        plan = solve_cislunar_transfer(STAGING_HUB, LLO_HUB, tick)
-                        acts.append({
-                            "kind": "launch_transit",
-                            "assembly_id": tug_id,
-                            "destination_node": LLO_HUB,
-                            "kits": ["kit_lloyard_5716"],
-                            "tof_hours": float(plan["tof_hours"]),
-                            "transfer_mode": str(plan["transfer_mode"]),
-                        })
-                        await self.client.dispatch_actions(key, acts, workflow_id="lunar-rescue-tug", current_tick=tick)
-                        self.db.log_agent_decision(
-                            tick,
-                            "lunar_biopharma",
-                            "rescue_stranded_tug",
-                            f"Rescuing stranded {tug_id} from {STAGING_HUB} -> {LLO_HUB} (+{lox_add}t LOX/{lh2_add}t LH2, low_energy TLI).",
-                            {"tug_id": tug_id, "fuel_now": fuel_now},
-                        )
+                    need_t = max(0.0, 35.0 - fuel_now)
+                    lox_add, lh2_add = self._clamped_hydrolox_pair(
+                        round(need_t * HYDROLOX_LOX_FRAC, 2),
+                        round(need_t * HYDROLOX_LH2_FRAC, 2),
+                        tick,
+                        min_total_t=1.2,
+                    )
+                    projected_t = fuel_now + lox_add + lh2_add
+                    if lox_add > 0.0 or projected_t >= 33.6:
+                        key = f"lunar:rescue-leo-tug:{tug_id}:{tick // 8}"
+                        if not self.db.has_dispatched(key):
+                            acts: List[Dict[str, Any]] = []
+                            if lox_add > 0.0 and lh2_add > 0.0:
+                                acts.append({"kind": "refuel_assembly", "assembly_id": tug_id, "lox_tonnes": lox_add, "lh2_tonnes": lh2_add})
+                            if projected_t >= 33.6:
+                                plan = solve_cislunar_transfer(STAGING_HUB, LLO_HUB, tick)
+                                acts.append({
+                                    "kind": "launch_transit",
+                                    "assembly_id": tug_id,
+                                    "destination_node": LLO_HUB,
+                                    "kits": [yard_kit_id],
+                                    "tof_hours": float(plan["tof_hours"]),
+                                    "transfer_mode": str(plan["transfer_mode"]),
+                                })
+                            if acts:
+                                await self.client.dispatch_actions(key, acts, workflow_id="lunar-rescue-tug", current_tick=tick)
+                                self.db.log_agent_decision(
+                                    tick,
+                                    "lunar_biopharma",
+                                    "rescue_stranded_tug",
+                                    f"Rescuing stranded {tug_id} ({yard_kit_id}) at {STAGING_HUB} (+{lox_add}t LOX/{lh2_add}t LH2, proj={projected_t:.1f}t).",
+                                    {"tug_id": tug_id, "yard_kit_id": yard_kit_id, "fuel_now": fuel_now, "projected_t": projected_t},
+                                )
 
         # 1b. Self-start from zero: if no llo_shipyard exists yet, bootstrap llo_shipyard_1 at llo_depot first!
         if not spawn_hold and not active_wfs and not self._has_llo_shipyard(telem):
@@ -395,6 +410,56 @@ class LunarBiopharmaGuild:
             return 0.0
         return round(min(requested_t, safe), 2)
 
+    def _clamped_hydrolox_pair(
+        self,
+        requested_lox: float,
+        requested_lh2: float,
+        tick: int,
+        min_total_t: float = 1.2,
+    ) -> Tuple[float, float]:
+        """Clamp LOX and LH2 together in strict 6:1 (85.7% LOX / 14.3% LH2) stoichiometric ratio.
+
+        Prevents bipropellant LOX:Fuel mass ratio violations when one propellant is short.
+        """
+        lox_cap = self._clamped_qty("lox", max(0.0, requested_lox), tick, min_t=0.0)
+        lh2_cap = self._clamped_qty("lh2", max(0.0, requested_lh2), tick, min_t=0.0)
+        max_total = min(lox_cap / HYDROLOX_LOX_FRAC, lh2_cap / HYDROLOX_LH2_FRAC)
+        if max_total < min_total_t:
+            return (0.0, 0.0)
+        return (
+            round(max_total * HYDROLOX_LOX_FRAC, 2),
+            round(max_total * HYDROLOX_LH2_FRAC, 2),
+        )
+
+    def _resolve_stowed_yard_kit(self, node_id: str, tick: int) -> Optional[str]:
+        """Dynamically find an existing stowed LLO shipyard kit at `node_id` (no hardcoded stale IDs)."""
+        cold = self.db.kv_get("last_cold_state", {}) or {}
+        for k in cold.get("kits") or []:
+            if not isinstance(k, dict):
+                continue
+            kid = str(k.get("id") or k.get("kit_id") or "").strip()
+            lbl = str(k.get("label") or "").lower()
+            bp = str(k.get("blueprint_id") or "").lower()
+            knode = str(k.get("node_id") or "")
+            if kid and knode == node_id and (SHIPYARD_BLUEPRINT in bp or "lloyard" in lbl or "shipyard" in lbl):
+                if not self._has_failure_for((kid, f"unknown payload kit '{kid}'", f"unknown stowed payload kit '{kid}'"), tick - 16):
+                    return kid
+        for wf in self.db.list_workflows(active_only=False):
+            if wf.get("kind") != "auto_llo_shipyard_bootstrap":
+                continue
+            ctx = wf.get("context") or {}
+            kid = str(ctx.get("yard_kit_id") or "").strip()
+            if not kid:
+                continue
+            # Only treat as residing at node_id if workflow reached DEPLOY_TUG/SCAVENGE/TLI/DEPLOY_SHIPYARD
+            if node_id == STAGING_HUB and ctx.get("deploy_tick") and not ctx.get("tli_tick"):
+                if not self._has_failure_for((kid, "unknown payload kit", "unknown stowed payload kit"), tick - 16):
+                    return kid
+            if node_id == LLO_HUB and ctx.get("tli_tick") and wf.get("state") != "COMPLETED":
+                if not self._has_failure_for((kid, "unknown payload kit", "unknown stowed payload kit"), tick - 16):
+                    return kid
+        return None
+
     def _staging_hydrolox_t(self) -> Tuple[float, float]:
         """Read pre-staged hydrolox inventory at STAGING_HUB from cold state snapshot (if unconsumed)."""
         if self.db.kv_get("lunar_staging_hydrolox_consumed", False):
@@ -415,7 +480,7 @@ class LunarBiopharmaGuild:
             return
         if not self._staging_orbit_ok():
             return
-        if not self._treasury_allows_spend(telem, 485_000.0, buffer_usd=50_000.0):
+        if not self._treasury_allows_spend(telem, 650_000.0, buffer_usd=50_000.0):
             return
         if not self._fleet_health_ok(telem):
             return
@@ -463,6 +528,8 @@ class LunarBiopharmaGuild:
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lox", "delta_tonnes": 400.0},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lch4", "delta_tonnes": 143.2},
                     {"kind": "spot_trade", "node_id": home_pad, "commodity": "lh2", "delta_tonnes": 50.5},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "structural_parts", "delta_tonnes": 0.75},
+                    {"kind": "spot_trade", "node_id": home_pad, "commodity": "avionics", "delta_tonnes": 0.25},
                 ]
                 res = await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
                 if not res.get("ok"):
@@ -496,7 +563,7 @@ class LunarBiopharmaGuild:
                             "destination_node": STAGING_HUB,
                             "launch_azimuth_deg": float(spec.get("launch_az_deg") or self._leo_return_azimuth_deg()),
                             "kits": [ctx["tug_kit_id"], ctx["yard_kit_id"]],
-                            "cargo": {"lox": 21.43, "lh2": 3.57},
+                            "cargo": {"lox": 20.57, "lh2": 3.43, "structural_parts": 0.75, "avionics": 0.25},
                             "weather_override": False,
                         },
                     ]
@@ -520,6 +587,9 @@ class LunarBiopharmaGuild:
                 if fail_msg or tick - int(ctx.get("launch_tick", tick)) > 12:
                     self.db.upsert_workflow(wf_id, wf["kind"], "FAILED", spec, ctx, tick, last_error=f"LLO yard launch failed: {fail_msg or 'timeout'}")
                 return
+            # Fresh hydrolox cargo just arrived at STAGING_HUB; drop any stale pre-arrival shortages.
+            self._avail_caps.pop("lox", None)
+            self._avail_caps.pop("lh2", None)
             tug_lbl = f"tug_lloyard_{tick}"
             key = f"lunar:{wf_id}:deploy-tug"
             if not self.db.has_dispatched(key):
@@ -542,13 +612,13 @@ class LunarBiopharmaGuild:
                 return
             key = f"lunar:{wf_id}:scavenge"
             if not self.db.has_dispatched(key):
-                lox_add = self._clamped_qty("lox", 20.5, tick, min_t=4.0)
-                lh2_add = self._clamped_qty("lh2", 3.4, tick, min_t=0.5)
+                lox_add, lh2_add = self._clamped_hydrolox_pair(24.0, 4.0, tick, min_total_t=4.0)
                 actions = [
                     {"kind": "bind_site_autonomy", "assembly_id": ctx["tug_asm_id"], "program_id": SITE_FDIR_PROGRAM},
-                    {"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "from_assembly_id": ctx["mk2_id"], "lox_tonnes": STAGE2_SCAVENGE_LOX_T, "lh2_tonnes": STAGE2_SCAVENGE_LH2_T},
-                    {"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "lox_tonnes": lox_add, "lh2_tonnes": lh2_add},
+                    {"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "from_assembly_id": ctx["mk2_id"], "lox_tonnes": LLO_YARD_STAGE2_SCAVENGE_LOX_T, "lh2_tonnes": LLO_YARD_STAGE2_SCAVENGE_LH2_T},
                 ]
+                if lox_add > 0.0 and lh2_add > 0.0:
+                    actions.append({"kind": "refuel_assembly", "assembly_id": ctx["tug_asm_id"], "lox_tonnes": lox_add, "lh2_tonnes": lh2_add})
                 await self.client.dispatch_actions(key, actions, workflow_id=wf_id, current_tick=tick)
             ctx["scavenge_tick"] = tick
             self.db.upsert_workflow(wf_id, wf["kind"], "TLI", spec, ctx, tick)
@@ -566,6 +636,7 @@ class LunarBiopharmaGuild:
                         "assembly_id": ctx["tug_asm_id"],
                         "destination_node": LLO_HUB,
                         "kits": [ctx["yard_kit_id"]],
+                        "cargo": {"structural_parts": 0.75, "avionics": 0.25},
                         "tof_hours": float(plan["tof_hours"]),
                         "transfer_mode": str(plan["transfer_mode"]),
                     },
