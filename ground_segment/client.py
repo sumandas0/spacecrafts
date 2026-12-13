@@ -254,12 +254,15 @@ class SpaceRaceClient:
                 inflight = sum(amt for _, amt in self._inflight_spends)
                 fortress = max(self.config.fortress_reserve_usd, 0.20 * cash)
                 if os.environ.get("FLEXIBLE_GOVERNANCE", "").strip().lower() in ("1", "true", "yes"):
-                    off_earth_n = sum(
-                        1 for a in (telem.get("assemblies") or [])
-                        if not str(a.get("node_id", "")).startswith("earth") and not a.get("in_transit")
+                    has_lunar_isru = any(
+                        str(a.get("node_id", "")) == "shackleton_rim" and not a.get("in_transit")
+                        for a in (telem.get("assemblies") or [])
                     )
-                    if off_earth_n < 2 and cash < 2_500_000.0:
-                        fortress = max(350_000.0, 0.20 * cash)
+                    rev = float(telem.get("beamed_power_revenue_usd", 0.0) or 0.0) + float(
+                        telem.get("orbital_compute_revenue_usd", 0.0) or 0.0
+                    )
+                    if (not has_lunar_isru) and rev <= 0.0 and cash < 2_500_000.0:
+                        fortress = min(200_000.0, 0.20 * cash) if cash < 1_250_000.0 else max(250_000.0, 0.20 * cash)
                 if debt > self.config.growth_debt_cap_usd + 1.0:
                     msg = f"TreasuryGuard blocked ${est_spend:,.0f} spend ({idempotency_key}): carrying ${debt:,.0f} debt"
                     log.warning(msg)

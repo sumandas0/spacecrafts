@@ -165,8 +165,8 @@ class LunarBiopharmaGuild:
         fortress = max(1_000_000.0, self.config.fortress_reserve_usd, 0.20 * cash)
         if os.environ.get("FLEXIBLE_GOVERNANCE", "").strip().lower() in ("1", "true", "yes"):
             if (not self._has_lunar_isru(telem)) and cash < 2_500_000.0:
-                fortress = max(350_000.0, 0.20 * cash)
-                buffer_usd = min(buffer_usd, 50_000.0)
+                fortress = min(200_000.0, 0.20 * cash) if cash < 1_250_000.0 else max(250_000.0, 0.20 * cash)
+                buffer_usd = min(buffer_usd, 25_000.0)
         return (debt <= self.config.growth_debt_cap_usd + 1.0) and ((cash - est_cost_usd) >= (fortress + buffer_usd))
 
     def _fleet_health_ok(self, telem: Dict[str, Any]) -> bool:

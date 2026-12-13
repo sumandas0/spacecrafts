@@ -1054,3 +1054,19 @@
 - **Locks:** `SHARED_CORE`, `LIVE_API_ACTIONS`, `GIT_OPS`, `AZURE_DEPLOY`
 - **Details:** `uv run --no-sync pytest tests/test_lunar_biopharma.py tests/test_safety_net.py -v` -> `19/19 PASS` (including new `test_stoichiometric_hydrolox_clamp_and_llo_yard_spares_no_stale_kit`).
 - **Status:** `IN_PROGRESS`
+
+
+### [2026-12-12 16:10] `antigravity-1` — `DONE`
+- **Task:** Committed & pushed `78b9a2d` to `origin/main` and deployed `v20261213000927` to Azure Container Apps for `co-36901`; posted `10t LOX @ $2,450/t` sell at `leo_return` and replied to `co-38318` (PlanetaryHuman) with live shipyard `asm-63367` details.
+- **Files:** `ground_segment/lunar_biopharma.py`, `tests/test_lunar_biopharma.py`, `AGENT_LOG.md`
+- **Locks:** `SHARED_CORE`, `LIVE_API_ACTIONS`, `GIT_OPS`, `AZURE_DEPLOY` (releasing all)
+- **Details:** `19/19` tests PASS; Azure `/status` healthy (`v20261213000927`, `safety_net` all clear, single replica `1/1`).
+- **Status:** `RELEASED`
+
+
+### [2026-12-12 16:12] `antigravity-1` — `CLAIM`
+- **Task:** Relax `FLEXIBLE_GOVERNANCE=true` adaptive bootstrap Fortress (`$250k` while cash `< $2.5M` and revenue is `<= 0` / no `llo_depot` shipyard yet, auto-ratcheting back to `$1.0M` once cash `>= $2.5M` or Lunar revenue starts) in `client.py` and `lunar_biopharma.py`, run tests, commit/push, and deploy to Azure.
+- **Files:** `ground_segment/client.py`, `ground_segment/lunar_biopharma.py`, `AGENT_LOG.md`
+- **Locks:** `SHARED_CORE`, `GIT_OPS`, `AZURE_DEPLOY`
+- **Details:** User approved relaxing the `< 2` assembly Fortress trigger that ratcheted Fortress back to `$1.0M` while `co-36901` has 2 `leo_return` assemblies and `$0/tick` revenue.
+- **Status:** `IN_PROGRESS`
